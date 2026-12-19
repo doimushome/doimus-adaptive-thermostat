@@ -1,0 +1,685 @@
+"use strict";
+
+const { test, describe, before, after } = require("node:test");
+const assert = require("node:assert");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const plugin = require("../index.js");
+
+let dataDir;
+const previousDataDir = process.env.DOIMUS_DATA;
+before(() => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bt-test-"));
+  process.env.DOIMUS_DATA = dataDir;
+});
+after(() => {
+  if (previousDataDir === undefined) delete process.env.DOIMUS_DATA;
+  else process.env.DOIMUS_DATA = previousDataDir;
+  if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+const STATUS_ID = "doimus-adaptive-thermostat";
+
+const BASE = {
+  target_temperature_c: 22,
+  min_correction_c: -3,
+  max_correction_c: 3,
+  setpoint_step_c: 0.5,
+  interval_seconds: 60,
+  override_minutes: 30,
+  echo_tolerance_c: 0.25,
+};
+
+const AUTO = { target_temperature_c: 22 };
+
+// Fake hub API: every handler is a single slot with a real disposer, and
+// subscribing is answered immediately with the snapshot (as the hub does).
+function harness(config, devices = []) {
+  const h = {
+    registered: [],
+    updates: [],
+    commands: [],
+    disposed: 0,
+    logs: [],
+    subscribeCount: 0,
+    handlers: { command: null, action: null, snapshot: null, event: null },
+  };
+  const slot = (name) => (fn) => {
+    h.handlers[name] = fn;
+    return () => {
+      if (h.handlers[name] === fn) {
+        h.handlers[name] = null;
+        h.disposed++;
+      }
+    };
+  };
+  h.api = {
+    registerDevice: (device) => h.registered.push(device),
+    updateDeviceState: (id, state) => h.updates.push({ id, state }),
+    setDeviceValue: (id, key, value) => h.commands.push({ id, key, value }),
+    onCommand: slot("command"),
+    onAction: slot("action"),
+    onDeviceSnapshot: slot("snapshot"),
+    onDeviceEvent: slot("event"),
+    subscribeDeviceEvents: () => {
+      h.subscribeCount++;
+      if (h.handlers.snapshot) h.handlers.snapshot(devices);
+    },
+    getConfig: () => config,
+    log: (level, message) => h.logs.push({ level, message }),
+  };
+  h.emit = (ev) => h.handlers.event && h.handlers.event(ev);
+  h.command = (...args) => h.handlers.command && h.handlers.command(...args);
+  h.action = (...args) => h.handlers.action && h.handlers.action(...args);
+  h.status = () => h.updates.filter((u) => u.id === STATUS_ID).pop().state;
+  h.card = () => h.registered.filter((d) => d.id === STATUS_ID).pop();
+  h.subtitle = () => h.card().metadata.subtitle;
+  h.commandsTo = (id) => h.commands.filter((c) => c.id === id);
+  h.clearCommands = () => (h.commands.length = 0);
+  return h;
+}
+
+function trv(overrides = {}, roomName) {
+  return {
+    id: "trv-1",
+    name: "Radiator TRV",
+    type: "thermostat",
+    room: roomName,
+    capabilities: ["temperature", "target_temp", "heating_state", "min_target_temp", "max_target_temp"],
+    state: { temperature: 20, target_temp: 21, heating_state: 1, ...overrides },
+  };
+}
+
+function room(temp = 21.5, id = "room-1", roomName) {
+  return {
+    id,
+    name: id === "room-1" ? "Room sensor" : `Sensor ${id}`,
+    type: "sensor",
+    room: roomName,
+    capabilities: ["temperature"],
+    state: { temperature: temp },
+  };
+}
+
+function contact(open, id = "window-1", roomName) {
+  return {
+    id,
+    name: id === "window-1" ? "Window" : `Contact ${id}`,
+    type: "sensor",
+    room: roomName,
+    capabilities: ["contact"],
+    state: { contact: open },
+  };
+}
+
+const event = (deviceId, state) => ({ deviceId, state });
+
+function boot(
+  config = BASE,
+  devices = [
+    trv({}, "Living room"),
+    room(21.5, "room-1", "Living room"),
+    contact(false, "window-1", "Living room"),
+  ],
+) {
+  const h = harness(config, devices);
+  plugin.start(config, h.api);
+  return h;
+}
+
+function twoRooms() {
+  return [
+    trv({}, "Living room"),
+    room(21.5, "room-1", "Living room"),
+    contact(false, "window-1", "Living room"),
+    {
+      ...trv({}, "Kitchen"),
+      id: "trv-2",
+      name: "Kitchen TRV",
+      state: { temperature: 20, target_temp: 21, heating_state: 1 },
+    },
+    room(21.5, "room-2", "Kitchen"),
+  ];
+}
+
+describe("virtual coordinator", () => {
+  test("registers one card with a master switch and read-only detail rows", () => {
+    const h = boot();
+    const card = h.card();
+    assert.strictEqual(card.metadata.virtual, true);
+    assert.deepStrictEqual(card.capabilities, ["on"]);
+    assert.strictEqual(card.metadata.subtitle, "Correcting 1 room to 22°C");
+    const rows = card.metadata.ui.sections[0].rows;
+    assert.deepStrictEqual(
+      rows.map((r) => [r.type, r.key]),
+      [["value", "status_text"], ["value", "target_temp"], ["value", "temperature"], ["table", "room_rows"]],
+    );
+    assert.strictEqual(card.metadata.ui.sections[0].title, undefined);
+    assert.strictEqual(h.status().rooms, "Living room");
+    plugin.stop();
+  });
+
+  test("the master switch turns heating off and back on", () => {
+    const h = boot();
+    h.clearCommands();
+    h.command(STATUS_ID, "on", false);
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+    assert.strictEqual(h.status().on, false);
+    assert.strictEqual(h.status().state, "paused");
+    assert.strictEqual(h.status().status_text, "Away — valves off, 22°C target kept");
+    assert.strictEqual(h.subtitle(), "Paused — valves off, 22°C target kept");
+
+    h.emit(event("window-1", { contact: true }));
+    assert.strictEqual(h.commandsTo("trv-1").length, 1); // already off
+
+    h.command(STATUS_ID, "on", true);
+    assert.strictEqual(h.commandsTo("trv-1").length, 1); // window still open
+    h.emit(event("window-1", { contact: false }));
+    assert.deepStrictEqual(h.commandsTo("trv-1").pop(), {
+      id: "trv-1", key: "heating_state", value: 1,
+    });
+    assert.strictEqual(h.status().state, "heating");
+    assert.strictEqual(h.status().status_text, "Heating to 22°C");
+    plugin.stop();
+  });
+
+  test("room rows read as off while paused and show a setpoint when heating", () => {
+    const h = boot();
+    const rows = () => h.status().room_rows;
+    assert.strictEqual(rows()[0].state, "Heat");
+    assert.strictEqual(rows()[0].set, "20.5");
+
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.strictEqual(rows()[0].state, "Off");
+    assert.strictEqual(rows()[0].set, "Off");
+    assert.match(rows()[0].detail, /window open, heating off/);
+    assert.deepStrictEqual(h.commandsTo("trv-1").map((c) => c.key), ["heating_state"]);
+    assert.strictEqual(h.commandsTo("trv-1")[0].value, 0);
+
+    h.emit(event("window-1", { contact: false }));
+    assert.deepStrictEqual(h.commandsTo("trv-1").map((c) => c.key), ["heating_state", "heating_state"]);
+    assert.strictEqual(rows()[0].state, "Heat");
+    assert.strictEqual(rows()[0].set, "20.5");
+    plugin.stop();
+  });
+
+  test("setConfig restarts with the new target", () => {
+    const h = boot();
+    plugin.setConfig({ ...BASE, target_temperature_c: 23 });
+    assert.strictEqual(h.subscribeCount, 2);
+    assert.strictEqual(h.commandsTo("trv-1").pop().value, 21.5); // 23 - 1.5
+    assert.strictEqual(h.status().target_temp, 23);
+    plugin.stop();
+  });
+});
+
+describe("power state and manual control", () => {
+  test("an open window cuts power even without a room sensor", () => {
+    const h = boot(BASE, [
+      trv({}, "Living room"),
+      { id: "room-1", type: "sensor", room: "Living room", capabilities: ["temperature"], state: {} },
+      contact(false, "window-1", "Living room"),
+    ]);
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+    assert.strictEqual(h.status().state, "waiting");
+    plugin.stop();
+  });
+
+  test("a hand-set target still yields to an open window", () => {
+    const h = boot();
+    plugin.__setNow(() => Date.now() + 10000);
+    h.emit(event("trv-1", { target_temp: 22 }));
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Off");
+    plugin.stop();
+  });
+
+  test("a hand change on heating_state is respected", () => {
+    const h = boot();
+    plugin.__setNow(() => Date.now() + 10000);
+    h.emit(event("trv-1", { heating_state: 0 }));
+    h.clearCommands();
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().room_rows[0].state, "Manual");
+    plugin.stop();
+  });
+
+  test("a power report after a restart is not mistaken for a hand change", () => {
+    const h = boot();
+    plugin.stop();
+    plugin.start(BASE, h.api);
+    h.emit(event("trv-1", { heating_state: 1 }));
+    plugin.__tick();
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
+    assert.ok(!h.logs.some((entry) => /heating switched .* by hand/.test(entry.message)));
+    plugin.stop();
+  });
+
+  test("an echo of our own power command is not reissued", () => {
+    const h = boot();
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.strictEqual(h.commandsTo("trv-1").length, 1);
+    h.emit(event("trv-1", { heating_state: 0 }));
+    plugin.__tick();
+    assert.strictEqual(h.commandsTo("trv-1").length, 1);
+    plugin.stop();
+  });
+
+  test("a stale target event does not create a manual override", () => {
+    const h = boot();
+    h.emit(event("trv-1", { target_temp: 21 }));
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+    plugin.stop();
+  });
+
+  test("a TRV without heating_state is left alone", () => {
+    const h = harness(AUTO, [
+      {
+        ...trv({}, "Living room"),
+        capabilities: ["temperature", "target_temp", "min_target_temp", "max_target_temp"],
+      },
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(AUTO, h.api);
+    assert.deepStrictEqual(h.commands, []);
+    assert.match(h.subtitle(), /1 TRV lacks a heating switch/);
+    plugin.stop();
+  });
+
+  test("unassigned valves stay visible in the subtitle", () => {
+    const h = harness(AUTO, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      { ...trv({}, ""), id: "trv-2" },
+    ]);
+    plugin.start(AUTO, h.api);
+    assert.match(h.subtitle(), /1 thermostat without a room/);
+    plugin.stop();
+  });
+
+  test("the master switch survives a config save", () => {
+    const h = boot();
+    const file = path.join(dataDir, "doimus-adaptive-thermostat.json");
+    h.command(STATUS_ID, "on", false);
+    assert.strictEqual(JSON.parse(fs.readFileSync(file, "utf8")).enabled, false);
+    plugin.setConfig({ ...BASE, target_temperature_c: 23 });
+    assert.strictEqual(h.card().state.on, false);
+    assert.strictEqual(h.status().on, false);
+    h.command(STATUS_ID, "on", true);
+    assert.strictEqual(JSON.parse(fs.readFileSync(file, "utf8")).enabled, true);
+    plugin.stop();
+  });
+
+  test("testConfig reports a paused processor", async () => {
+    const h = boot();
+    h.command(STATUS_ID, "on", false);
+    const result = await h.action("testConfig");
+    assert.strictEqual(result.ok, false);
+    assert.match(result.message, /paused/);
+    h.command(STATUS_ID, "on", true);
+    plugin.stop();
+  });
+});
+
+describe("hub-room grouping", () => {
+  test("pairs each TRV with its own room's sensors and contacts", () => {
+    const h = harness(AUTO, twoRooms());
+    plugin.start(AUTO, h.api);
+    assert.strictEqual(plugin.__status().groups, 2);
+    assert.deepStrictEqual(plugin.__status().rooms, ["Kitchen", "Living room"]);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [{ id: "trv-1", key: "target_temp", value: 20.5 }]);
+    assert.deepStrictEqual(h.commandsTo("trv-2"), [{ id: "trv-2", key: "target_temp", value: 20.5 }]);
+    assert.strictEqual(h.status().rooms, "Kitchen, Living room");
+    assert.strictEqual(h.subtitle(), "Correcting 2 rooms to 22°C");
+    assert.match(h.status().details, /Living room · Radiator TRV: room 21.5°C, valve reads 20°C → set to 20.5°C/);
+    plugin.stop();
+  });
+
+  test("averages several sensors in one room and ORs its contacts", () => {
+    const devices = [
+      trv({}, "Living room"),
+      room(21, "room-1", "Living room"),
+      room(22, "room-2", "Living room"),
+      contact(false, "window-1", "Living room"),
+      contact(true, "window-2", "Living room"),
+    ];
+    const h = harness(AUTO, devices);
+    plugin.start(AUTO, h.api);
+    assert.strictEqual(h.status().temperature, 21.5);
+    assert.deepStrictEqual(h.commandsTo("trv-1").map((c) => c.key), ["heating_state"]);
+    assert.strictEqual(h.commandsTo("trv-1")[0].value, 0);
+    assert.match(h.subtitle(), /1 window open, heating off/);
+    h.emit(event("window-2", { contact: false }));
+    assert.deepStrictEqual(h.commandsTo("trv-1").map((c) => c.key), ["heating_state", "heating_state", "target_temp"]);
+    assert.strictEqual(h.commandsTo("trv-1").at(-2).value, 1);
+    plugin.stop();
+  });
+
+  test("roomless TRVs collapse into one note instead of phantom groups", () => {
+    const h = harness(AUTO, [
+      trv(),
+      { ...trv(), id: "trv-2", name: "Second TRV" },
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(AUTO, h.api);
+    assert.strictEqual(plugin.__status().groups, 0);
+    assert.strictEqual(h.commands.length, 0);
+    assert.strictEqual(h.subtitle(), "No rooms ready — 2 thermostats without a room");
+    assert.match(h.status().details, /2 thermostats without a room — assign rooms in the app/);
+    plugin.stop();
+  });
+
+  test("a sensor in another room is never borrowed", () => {
+    const h = harness(AUTO, [trv({}, "Living room"), room(21.5, "room-1", "Kitchen")]);
+    plugin.start(AUTO, h.api);
+    assert.strictEqual(h.commands.length, 0);
+    assert.match(h.status().details, /no room sensor in this room/);
+    plugin.stop();
+  });
+});
+
+describe("hub rooms are the only source of grouping", () => {
+  test("device names never create rooms", () => {
+    const devices = [
+      { ...trv({ temperature: 19 }), name: "Finestra Salotto", room: "" },
+      { ...room(20.5, "sensor-1"), name: "Porta Salotto", room: "" },
+    ];
+    const h = harness(AUTO, devices);
+    plugin.start(AUTO, h.api);
+    assert.strictEqual(plugin.__status().groups, 0);
+    assert.strictEqual(h.commands.length, 0);
+    assert.strictEqual(h.status().state, "waiting");
+    assert.strictEqual(h.status().temperature, "");
+    assert.strictEqual(h.status().correction, "");
+    assert.strictEqual(h.subtitle(), "No rooms ready — 1 thermostat without a room");
+    assert.match(
+      h.status().details,
+      /1 thermostat without a room — assign rooms in the app/,
+    );
+    plugin.stop();
+  });
+
+  test("a null room is not treated as a room", () => {
+    const h = harness(AUTO, [trv({}, null), room(20.5, "sensor-1", "Kitchen")]);
+    plugin.start(AUTO, h.api);
+    assert.strictEqual(plugin.__status().groups, 0);
+    assert.strictEqual(h.commands.length, 0);
+    plugin.stop();
+  });
+
+  test("any sensor in the assigned room is used, whatever its name", () => {
+    const h = harness(AUTO, [
+      trv({ temperature: 19 }, "Salotto"),
+      { ...room(20.5, "sensor-1", "Salotto"), name: "Balcone Salotto" },
+      contact(false, "window-1", "Salotto"),
+    ]);
+    plugin.start(AUTO, h.api);
+    assert.deepStrictEqual(plugin.__status().rooms, ["Salotto"]);
+    assert.strictEqual(h.commandsTo("trv-1").pop().value, 20.5);
+    assert.match(h.status().details, /Salotto · Radiator TRV: room 20.5°C, valve reads 19°C → set to 20.5°C/);
+    plugin.stop();
+  });
+
+  test("a mismatched name never borrows another room's sensor", () => {
+    const devices = [
+      { ...trv({ temperature: 19 }, "Kitchen"), name: "Radiator Camera" },
+      { ...room(20.5, "room-1", "Kitchen"), name: "Porta Salotto" },
+      { ...trv({ temperature: 19 }, "Living room"), id: "trv-2", name: "Radiator Kitchen" },
+      { ...room(18, "room-2", "Living room"), name: "Camera" },
+    ];
+    const h = harness(AUTO, devices);
+    plugin.start(AUTO, h.api);
+    assert.deepStrictEqual(plugin.__status().rooms, ["Kitchen", "Living room"]);
+    assert.strictEqual(h.commandsTo("trv-1").pop().value, 20.5);
+    assert.strictEqual(h.commandsTo("trv-2").pop().value, 23);
+    plugin.stop();
+  });
+});
+
+describe("external sensor correction", () => {
+  test("room warmer than TRV: lower the TRV setpoint by the measured offset", () => {
+    const h = boot();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 20.5 },
+    ]);
+    const status = h.status();
+    assert.strictEqual(status.temperature, 21.5);
+    assert.strictEqual(status.target_temp, 22);
+    assert.strictEqual(status.correction, 1.5);
+    assert.strictEqual(status.state, "heating");
+
+    h.clearCommands();
+    plugin.__tick();
+    assert.strictEqual(h.commands.length, 0);
+    plugin.stop();
+  });
+
+  test("a fresh group does not rewrite a target the mirror already holds", () => {
+    const h = boot(undefined, [
+      trv({ target_temp: 20.5 }, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().correction, 1.5);
+    plugin.stop();
+  });
+
+  test("a stale snapshot echo does not re-issue a command already in effect", () => {
+    const h = boot();
+    assert.strictEqual(h.commandsTo("trv-1").pop().value, 20.5);
+    h.clearCommands();
+    h.handlers.snapshot([
+      trv({ target_temp: 21 }, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    plugin.stop();
+  });
+
+  test("room colder than TRV: raise the setpoint, clamped to the configured limits", () => {
+    const h = boot(BASE, [
+      trv({ temperature: 23 }, "Living room"),
+      room(19, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    assert.strictEqual(h.commandsTo("trv-1")[0].value, 25); // -3 clamp
+    assert.strictEqual(h.status().correction, -3);
+
+    const tight = { ...BASE, max_correction_c: 1.2 };
+    const h2 = boot(tight, [
+      trv({ temperature: 20, target_temp: 20 }, "Living room"),
+      room(26, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    assert.strictEqual(h2.commandsTo("trv-1")[0].value, 21); // 22 - 1 rounded to 0.5
+    assert.strictEqual(h2.status().correction, 1);
+    plugin.stop();
+  });
+
+  test("the derived setpoint stays inside the TRV's advertised range", (t) => {
+    t.after(() => plugin.stop());
+    const cfg = { ...BASE, min_correction_c: -10, max_correction_c: 10 };
+    const h = harness(cfg, [
+      trv(
+        { temperature: 20, target_temp: 21, min_target_temp: 18, max_target_temp: 24 },
+        "Living room",
+      ),
+      room(10, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(cfg, h.api);
+    const last = h.commandsTo("trv-1").at(-1);
+    assert.ok(last, "a correction was issued");
+    assert.ok(last.value <= 24 && last.value >= 18, `setpoint ${last.value} inside 18–24`);
+  });
+
+  test("missing readings publish a waiting subtitle and command nothing", () => {
+    const h = boot(BASE, [
+      trv({}, "Living room"),
+      { id: "room-1", type: "sensor", room: "Living room", state: {} },
+      contact(false, "window-1", "Living room"),
+    ]);
+    assert.strictEqual(h.commands.length, 0);
+    assert.strictEqual(h.subtitle(), "Waiting for room sensors");
+    assert.strictEqual(h.status().state, "waiting");
+    plugin.stop();
+  });
+});
+
+test("open contact pauses, closed contact restores the corrected target", () => {
+  const h = boot();
+  h.emit(event("window-1", { contact: true }));
+  assert.deepStrictEqual(h.commandsTo("trv-1").pop(), { id: "trv-1", key: "heating_state", value: 0 });
+  assert.strictEqual(h.status().state, "paused");
+  assert.match(h.subtitle(), /1 window open, heating off/);
+
+  h.emit(event("window-1", { contact: false }));
+  assert.deepStrictEqual(h.commandsTo("trv-1").pop(), { id: "trv-1", key: "heating_state", value: 1 });
+  assert.strictEqual(h.status().state, "heating");
+  assert.strictEqual(h.subtitle(), "Correcting 1 room to 22°C");
+  plugin.stop();
+});
+
+describe("safe commands", () => {
+  test("a device without target_temp is never treated as a thermostat", async () => {
+    const limited = trv({}, "Living room");
+    limited.capabilities = ["temperature"];
+    const h = boot(BASE, [
+      limited,
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    assert.strictEqual(plugin.__status().groups, 0);
+    assert.strictEqual(h.commands.length, 0);
+    assert.strictEqual(h.status().state, "waiting");
+    assert.match(h.subtitle(), /No thermostats found/);
+    const result = await h.action("testConfig");
+    assert.strictEqual(result.ok, false);
+    assert.match(result.message, /No thermostats with a target temperature found/);
+    plugin.stop();
+  });
+
+  test("a water heater and an air conditioner are neither valves nor room sensors", () => {
+    const heater = {
+      id: "ariston-heater", name: "Ariston Heater", type: "thermostat", room: "Laundry",
+      capabilities: ["power", "target_temp", "heating_state", "mode", "smart"],
+      state: { temperature: 54, target_temp: 40 },
+    };
+    const ac = {
+      id: "daikin-ac", name: "Daikin", type: "thermostat", room: "Living room",
+      capabilities: ["on", "temperature", "target_temp", "heating_mode", "heating_state", "mode"],
+      state: { temperature: 30, target_temp: 24 },
+    };
+    const h = boot(BASE, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      heater,
+      ac,
+    ]);
+    assert.deepStrictEqual(plugin.__status().rooms, ["Living room"]);
+    assert.strictEqual(h.status().rooms, "Living room");
+    assert.strictEqual(h.status().temperature, 21.5);
+    assert.strictEqual(h.commandsTo("ariston-heater").length, 0);
+    assert.strictEqual(h.commandsTo("daikin-ac").length, 0);
+    assert.match(h.status().details, /^Living room ·/);
+    plugin.stop();
+  });
+
+  test("a hand change wins only in its own room", () => {
+    let now = Date.parse("2026-01-01T12:00:00Z");
+    const config = { ...AUTO, target_temperature_c: 22 };
+    const h = harness(config, twoRooms());
+    plugin.start(config, h.api);
+    plugin.__setNow(() => new Date(now));
+    assert.strictEqual(h.commandsTo("trv-1")[0].value, 20.5);
+
+    // Hardware rounding of our own command: not a manual override.
+    h.emit(event("trv-1", { target_temp: 20.6 }));
+    h.clearCommands();
+    plugin.__tick();
+    assert.strictEqual(h.commandsTo("trv-1").length, 0);
+    assert.strictEqual(h.status().state, "heating");
+
+    // A human sets 19 °C on one TRV: leave that room alone, keep the other.
+    now += 5000;
+    h.emit(event("trv-1", { target_temp: 19 }));
+    h.clearCommands();
+    plugin.__tick();
+    assert.strictEqual(h.commandsTo("trv-1").length, 0);
+    assert.strictEqual(h.commandsTo("trv-2").length, 0); // already at setpoint
+    assert.strictEqual(h.status().state, "heating");
+    assert.match(h.status().details, /Living room · Radiator TRV: room 21.5°C — setpoint changed by hand, left alone/);
+
+    now += 31 * 60000;
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 20.5 },
+    ]);
+    plugin.stop();
+  });
+
+  test("testConfig reports the live correction, even with auto setup", async () => {
+    const h = harness(AUTO, twoRooms());
+    plugin.start(AUTO, h.api);
+    const result = await h.action("testConfig");
+    assert.strictEqual(result.ok, true);
+    assert.match(result.message, /2 rooms ready/);
+    assert.match(result.message, /correction 1.5°C, TRV target 20.5°C/);
+    plugin.stop();
+  });
+
+  test("testConfig explains what is missing when nothing was detected", async () => {
+    const h = harness(AUTO, [trv()]);
+    plugin.start(AUTO, h.api);
+    const result = await h.action("testConfig");
+    assert.strictEqual(result.ok, false);
+    assert.match(result.message, /thermostat without a room — assign rooms in the app/);
+    plugin.stop();
+  });
+});
+
+test("stop clears the timer, disposes every handler and silences events", () => {
+  const h = boot();
+  assert.strictEqual(plugin.__status().timerActive, true);
+  assert.strictEqual(plugin.__status().disposerCount, 4);
+  plugin.stop();
+  assert.strictEqual(plugin.__status(), null);
+  assert.strictEqual(h.disposed, 4);
+  assert.strictEqual(h.handlers.command, null);
+  assert.strictEqual(h.handlers.action, null);
+  assert.strictEqual(h.handlers.snapshot, null);
+  assert.strictEqual(h.handlers.event, null);
+
+  h.clearCommands();
+  h.emit(event("window-1", { contact: true }));
+  h.command(STATUS_ID, "on", false);
+  plugin.__tick(); // no active state: must not write anything
+  assert.strictEqual(h.commands.length, 0);
+});

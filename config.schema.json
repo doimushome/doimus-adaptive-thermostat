@@ -1,0 +1,68 @@
+{
+  "schema": {
+    "type": "object",
+    "properties": {
+      "target_temperature_c": {
+        "type": "number",
+        "title": "Room target (°C)",
+        "default": 21,
+        "minimum": 5,
+        "maximum": 35,
+        "description": "The temperature you actually want in each room."
+      },
+      "min_correction_c": {
+        "type": "number",
+        "title": "Smallest correction (°C)",
+        "default": -3,
+        "minimum": -10,
+        "maximum": 0,
+        "advanced": true,
+        "description": "Lower limit for the sensor correction."
+      },
+      "max_correction_c": {
+        "type": "number",
+        "title": "Largest correction (°C)",
+        "default": 3,
+        "minimum": 0,
+        "maximum": 10,
+        "advanced": true,
+        "description": "Upper limit for the sensor correction."
+      },
+      "setpoint_step_c": {
+        "type": "number",
+        "title": "Setpoint step (°C)",
+        "default": 0.5,
+        "minimum": 0.1,
+        "maximum": 1,
+        "advanced": true,
+        "description": "Rounding step for the corrected TRV target."
+      },
+      "interval_seconds": {
+        "type": "integer",
+        "title": "Check interval (seconds)",
+        "default": 60,
+        "minimum": 10,
+        "maximum": 600,
+        "advanced": true
+      },
+      "override_minutes": {
+        "type": "integer",
+        "title": "Respect hand changes for (minutes)",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 480,
+        "advanced": true,
+        "description": "How long a target changed by hand is left alone."
+      },
+      "echo_tolerance_c": {
+        "type": "number",
+        "title": "Command echo tolerance (°C)",
+        "default": 0.25,
+        "minimum": 0,
+        "maximum": 2,
+        "advanced": true,
+        "description": "Difference treated as an echo of our own command."
+      }
+    }
+  }
+}
