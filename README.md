@@ -4,8 +4,10 @@ A small, local Doimus **processor** for the TRVs and air conditioners you
 already have. No hardware, account or cloud of its own: it reads your devices,
 writes setpoints back and publishes one virtual device.
 
-Inspired by [Better Thermostat](https://github.com/KartoffelToby/better_thermostat)
-(AGPL-3.0). This is a clean-room reimplementation; no upstream code included.
+Referred to [Better Thermostat](https://github.com/KartoffelToby/better_thermostat)
+(AGPL-3.0) as a starting reference; this is an independent clean-room
+reimplementation for Doimus, extended with air-conditioner comfort support.
+No upstream code included.
 
 ## What it does
 
@@ -106,6 +108,6 @@ node --check index.js
 
 ## License
 
-MIT — see [LICENSE.md](LICENSE.md). Upstream Better Thermostat is published by
-KartoffelToby under the AGPL-3.0 license; see [NOTICE](NOTICE). The two projects
-share an idea, not code.
+MIT — see [LICENSE.md](LICENSE.md). Better Thermostat is published by
+KartoffelToby under the AGPL-3.0 license and was used as a starting reference;
+the two projects share an idea, not code. See [NOTICE](NOTICE).

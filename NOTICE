@@ -1,14 +1,13 @@
-doimus-better-thermostat
-Copyright 2026 the doimus-better-thermostat contributors
+Doimus Adaptive Thermostat — NOTICE
 
-This project is inspired by Better Thermostat
-(https://github.com/KartoffelToby/better_thermostat), published by
-KartoffelToby under the GNU Affero General Public License, version 3
+Starter reference: Better Thermostat
+    https://github.com/KartoffelToby/better_thermostat
+Upstream is licensed under the GNU Affero General Public License, version 3
 (AGPL-3.0).
 
-Clean-room reimplementation; no upstream code included. The Doimus device
-mirror, virtual device contract and control logic were written independently
-for the Doimus plugin SDK. No upstream assets or decompiled material are
-distributed.
+Referred to Better Thermostat as a starting reference; independent clean-room reimplementation for Doimus extended with air-conditioner support. No upstream code included.
 
-This plugin is licensed under the MIT License. See LICENSE.md.
+The Doimus device mirror, virtual device contract and control logic were
+written independently for the Doimus plugin SDK. No upstream assets or
+decompiled material are distributed. Because no upstream code is included, the
+plugin is released under the MIT License (see LICENSE.md).
