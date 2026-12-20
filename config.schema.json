@@ -10,6 +10,13 @@
         "maximum": 35,
         "description": "The temperature you actually want in each room."
       },
+      "cooling_target_c": {
+        "type": "number",
+        "title": "Cooling target (°C)",
+        "minimum": 5,
+        "maximum": 35,
+        "description": "Room target when an air conditioner is cooling. Leave empty to use Room target."
+      },
       "min_correction_c": {
         "type": "number",
         "title": "Smallest correction (°C)",

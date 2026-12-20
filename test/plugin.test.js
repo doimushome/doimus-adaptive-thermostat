@@ -114,6 +114,45 @@ function contact(open, id = "window-1", roomName) {
   };
 }
 
+function daikinAc(overrides = {}, roomName = "Living room") {
+  return {
+    id: "daikin-ac",
+    name: "Daikin AC",
+    type: "air_conditioner",
+    room: roomName,
+    capabilities: ["on", "temperature", "target_temp", "mode"],
+    state: { on: true, mode: 3, temperature: 25, target_temp: 24, ...overrides },
+  };
+}
+
+function onectaAc(overrides = {}, roomName = "Living room") {
+  return {
+    id: "onecta-ac",
+    name: "Onecta AC",
+    type: "air_conditioner",
+    room: roomName,
+    capabilities: ["on", "temperature", "target_temp", "heating_mode", "heating_state", "mode"],
+    state: {
+      on: true, mode: 3, heating_mode: 2, heating_state: 2, temperature: 25, target_temp: 24,
+      ...overrides,
+    },
+  };
+}
+
+function nestAc(overrides = {}, roomName = "Living room") {
+  return {
+    id: "nest-ac",
+    name: "Nest AC",
+    type: "air_conditioner",
+    room: roomName,
+    capabilities: ["temperature", "target_temp", "heating_state", "heating_mode", "humidity"],
+    state: {
+      temperature: 26, target_temp: 23, heating_mode: 2, heating_state: 1, humidity: 50,
+      ...overrides,
+    },
+  };
+}
+
 const event = (deviceId, state) => ({ deviceId, state });
 
 function boot(
@@ -661,6 +700,215 @@ describe("safe commands", () => {
     const result = await h.action("testConfig");
     assert.strictEqual(result.ok, false);
     assert.match(result.message, /thermostat without a room — assign rooms in the app/);
+    plugin.stop();
+  });
+});
+
+describe("air conditioners", () => {
+  test("cooling uses the cooling target, corrects the setpoint and reads as Cool", () => {
+    const cfg = { ...BASE, target_temperature_c: 22, cooling_target_c: 24 };
+    const h = harness(cfg, [
+      daikinAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(cfg, h.api);
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
+      { id: "daikin-ac", key: "target_temp", value: 22.5 },
+    ]);
+    const status = h.status();
+    assert.strictEqual(status.state, "cooling");
+    assert.strictEqual(status.status_text, "Cooling to 24°C");
+    assert.strictEqual(status.target_temp, 24);
+    assert.strictEqual(status.correction, 1.5);
+    assert.strictEqual(h.subtitle(), "Correcting 1 room to 24°C");
+    assert.strictEqual(status.room_rows[0].state, "Cool");
+    assert.strictEqual(status.room_rows[0].set, "22.5");
+    assert.match(
+      status.room_rows[0].detail,
+      /Living room · Daikin AC: room 26.5°C, unit reads 25°C → set to 22.5°C \(sensor offset 1.5°C from the room target\)/,
+    );
+    plugin.stop();
+  });
+
+  test("without a cooling target the room target is used in cooling too", () => {
+    const h = harness(BASE, [
+      daikinAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
+      { id: "daikin-ac", key: "target_temp", value: 20.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Cooling to 22°C");
+    plugin.stop();
+  });
+
+  test("heating mode uses the room target and reads as Heat", () => {
+    const h = harness(BASE, [
+      daikinAc({ mode: 2, temperature: 21, target_temp: 20 }),
+      room(19.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
+      { id: "daikin-ac", key: "target_temp", value: 23.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Heating to 22°C");
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
+    plugin.stop();
+  });
+
+  test("an open window switches the AC off via `on` and restores it on close", () => {
+    const h = harness(BASE, [
+      onectaAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "on", value: false },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Off");
+    assert.strictEqual(h.status().room_rows[0].set, "Off");
+    assert.match(h.subtitle(), /1 window open, cooling off/);
+
+    h.emit(event("onecta-ac", { on: false }));
+    plugin.__tick();
+    assert.strictEqual(h.status().room_rows[0].state, "Off");
+
+    h.emit(event("window-1", { contact: false }));
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "on", value: false },
+      { id: "onecta-ac", key: "on", value: true },
+    ]);
+    plugin.stop();
+  });
+
+  test("the master switch pauses an AC and resumes only one that was on", () => {
+    const h = harness(BASE, [
+      onectaAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    h.clearCommands();
+    h.command(STATUS_ID, "on", false);
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "on", value: false },
+    ]);
+    assert.strictEqual(h.status().status_text, "Away — climate off, 22°C target kept");
+    h.clearCommands();
+    h.command(STATUS_ID, "on", true);
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "on", value: true },
+    ]);
+    plugin.stop();
+
+    const off = harness(BASE, [
+      onectaAc({ on: false, heating_mode: 0, heating_state: 0 }, "Living room"),
+      room(26.5, "room-1", "Living room"),
+    ]);
+    plugin.start(BASE, off.api);
+    off.clearCommands();
+    off.command(STATUS_ID, "on", false);
+    off.command(STATUS_ID, "on", true);
+    plugin.__tick();
+    assert.deepStrictEqual(off.commandsTo("onecta-ac"), []);
+    plugin.stop();
+  });
+
+  test("an AC without `on` is switched through heating_mode and restores its mode", () => {
+    const h = harness(BASE, [
+      nestAc(),
+      room(27, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    assert.deepStrictEqual(h.commandsTo("nest-ac"), [
+      { id: "nest-ac", key: "target_temp", value: 21 },
+    ]);
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("nest-ac"), [
+      { id: "nest-ac", key: "heating_mode", value: 0 },
+    ]);
+    h.emit(event("nest-ac", { heating_mode: 0 }));
+    plugin.__tick();
+    assert.strictEqual(h.status().room_rows[0].state, "Off");
+    h.emit(event("window-1", { contact: false }));
+    assert.deepStrictEqual(h.commandsTo("nest-ac").at(-1), {
+      id: "nest-ac", key: "heating_mode", value: 2,
+    });
+    plugin.stop();
+  });
+
+  test("a hand power change pauses AC control for the override period", () => {
+    const h = harness(BASE, [
+      daikinAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    plugin.__setNow(() => Date.now() + 10000);
+    h.emit(event("daikin-ac", { on: false }));
+    h.clearCommands();
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), []);
+    assert.strictEqual(h.status().room_rows[0].state, "Manual");
+    plugin.stop();
+  });
+
+  test("fan-only and auto-range modes do not rewrite the setpoint", () => {
+    const fan = harness(BASE, [
+      daikinAc({ mode: 1, temperature: 26, target_temp: 23 }),
+      room(27, "room-1", "Living room"),
+    ]);
+    plugin.start(BASE, fan.api);
+    assert.deepStrictEqual(fan.commandsTo("daikin-ac"), []);
+    assert.strictEqual(fan.status().room_rows[0].state, "Paused");
+    assert.match(fan.status().room_rows[0].detail, /fan only, setpoint not adjusted/);
+    plugin.stop();
+
+    const range = harness(BASE, [
+      nestAc({
+        heating_mode: 3,
+        target_temp_low: 20,
+        target_temp_high: 26,
+        temperature: 26,
+        target_temp: 23,
+      }),
+      room(27, "room-1", "Living room"),
+    ]);
+    plugin.start(BASE, range.api);
+    assert.deepStrictEqual(range.commandsTo("nest-ac"), []);
+    assert.strictEqual(range.status().room_rows[0].state, "Paused");
+    assert.match(range.status().room_rows[0].detail, /auto range, setpoint not adjusted/);
+    plugin.stop();
+  });
+
+  test("an AC without a power control is reported and left alone", () => {
+    const ac = daikinAc();
+    ac.capabilities = ["temperature", "target_temp", "mode"];
+    const h = harness(BASE, [ac, room(26.5, "room-1", "Living room")]);
+    plugin.start(BASE, h.api);
+    assert.strictEqual(plugin.__status().groups, 0);
+    assert.deepStrictEqual(h.commands, []);
+    assert.match(h.subtitle(), /1 air conditioner lacks a power control/);
+    assert.match(h.status().details, /1 air conditioner without a power control — left alone/);
+    plugin.stop();
+  });
+
+  test("testConfig reports an AC as unit", async () => {
+    const cfg = { ...BASE, cooling_target_c: 24 };
+    const h = harness(cfg, [daikinAc(), room(26.5, "room-1", "Living room")]);
+    plugin.start(cfg, h.api);
+    const result = await h.action("testConfig");
+    assert.strictEqual(result.ok, true);
+    assert.match(result.message, /Room 26.5°C, unit 25°C — correction 1.5°C, unit target 22.5°C/);
     plugin.stop();
   });
 });

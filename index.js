@@ -3,15 +3,18 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-// doimus-adaptive-thermostat — a small local processor for the TRVs you already
-// have. It finds each warmer's room from the hub's device graph, corrects the
-// setpoint from that room's sensors and pauses on open contacts. Clean-room
-// reimplementation of the idea, not of any upstream source. No hardware, no
-// cloud, no polling.
+// doimus-adaptive-thermostat — a small local processor for the TRVs and air
+// conditioners you already have. It finds each unit's room from the hub's
+// device graph, corrects the setpoint from that room's sensors and pauses on
+// open contacts. Clean-room reimplementation of the idea, not of any upstream
+// source. No hardware, no cloud, no polling.
 
 const STATUS_ID = "doimus-adaptive-thermostat";
 const TARGET_KEY = "target_temp";
 const POWER_KEY = "heating_state";
+const AC_TYPE = "air_conditioner";
+const AC_MIN_TEMP = 16;
+const AC_MAX_TEMP = 32;
 
 // Only `on` is writable: everything else on the status card is a readout.
 // metadata.ui rows of type "value" are read-only and need no capability.
@@ -90,6 +93,7 @@ function readConfig(raw) {
   const step = num(cfg.setpoint_step_c, 0.5);
   return {
     target: clamp(num(cfg.target_temperature_c, 21), 5, 35),
+    coolingTarget: temperature(cfg.cooling_target_c),
     minCorrection: Math.min(lo, hi),
     maxCorrection: Math.max(lo, hi),
     step: step > 0 ? step : 0.5,
@@ -108,10 +112,11 @@ function noteMirror(current, device) {
   if (!id) return;
   let entry = current.mirror.get(id);
   if (!entry) {
-    entry = { id, name: "", room: "", capabilities: [], values: {}, virtual: false };
+    entry = { id, name: "", type: "", room: "", capabilities: [], values: {}, virtual: false };
     current.mirror.set(id, entry);
   }
   if (device.name !== undefined) entry.name = String(device.name);
+  if (device.type !== undefined) entry.type = String(device.type);
   if (typeof device.room === "string") entry.room = device.room.trim();
   if (device.metadata && device.metadata.virtual !== undefined) {
     entry.virtual = Boolean(device.metadata.virtual);
@@ -127,12 +132,88 @@ function reports(entry, key) {
 }
 
 function isValveCandidate(entry) {
-  return !entry.virtual && [TARGET_KEY, "temperature", "min_target_temp"]
+  return !entry.virtual && entry.type !== AC_TYPE && [TARGET_KEY, "temperature", "min_target_temp"]
     .every((key) => entry.capabilities.includes(key));
 }
 
 function isWarmer(entry) {
   return isValveCandidate(entry) && entry.capabilities.includes(POWER_KEY);
+}
+
+function powerKeyFor(entry) {
+  if (entry.capabilities.includes("on")) return "on";
+  if (entry.capabilities.includes("heating_mode")) return "heating_mode";
+  if (entry.capabilities.includes(POWER_KEY)) return POWER_KEY;
+  return null;
+}
+
+function isAirConditionerCandidate(entry) {
+  return !entry.virtual && entry.type === AC_TYPE &&
+    entry.capabilities.includes(TARGET_KEY) &&
+    entry.capabilities.includes("temperature") &&
+    powerKeyFor(entry) !== null;
+}
+
+function isAirConditionerWithoutControl(entry) {
+  return !entry.virtual && entry.type === AC_TYPE &&
+    entry.capabilities.includes(TARGET_KEY) &&
+    entry.capabilities.includes("temperature") &&
+    powerKeyFor(entry) === null;
+}
+
+function truthyOn(value) {
+  if (value === true || value === 1 || value === "1" || value === "true") return true;
+  if (value === false || value === 0 || value === "0" || value === "false") return false;
+  return null;
+}
+
+function powerIsOn(key, value) {
+  if (value === undefined || value === null) return null;
+  if (key === "on") return truthyOn(value);
+  const n = Number(value);
+  return Number.isFinite(n) ? n !== 0 : null;
+}
+
+// Air conditioner modes follow the shared numbering of the local Daikin and
+// Onecta plugins (`mode`: 1 fan, 2 heat, 3 cool, 6 auto, 7 dry) and Google
+// Nest's `heating_mode` (0 off, 1 heat, 2 cool, 3 heat&cool, 4 eco).
+function acInfo(entry, powerKey) {
+  const values = entry.values || {};
+  const has = (key) => entry.capabilities.includes(key);
+  const heatingMode = has("heating_mode") && values.heating_mode != null
+    ? Number(values.heating_mode)
+    : null;
+  const nativeMode = has("mode") && values.mode != null ? Number(values.mode) : null;
+  let cooling = false;
+  let skipSetpoint = false;
+  let modeLabel = "";
+  if (heatingMode !== null) {
+    cooling = heatingMode === 2;
+    if (heatingMode === 0) {
+      skipSetpoint = true;
+      modeLabel = "off";
+    } else if (heatingMode === 4) {
+      skipSetpoint = true;
+      modeLabel = "eco";
+    } else if (heatingMode === 3 && values.target_temp_low !== undefined &&
+        values.target_temp_high !== undefined) {
+      skipSetpoint = true;
+      modeLabel = "auto range";
+    }
+  } else if (nativeMode !== null) {
+    cooling = nativeMode === 3;
+    if (nativeMode === 1) {
+      skipSetpoint = true;
+      modeLabel = "fan only";
+    } else if (nativeMode === 7) {
+      skipSetpoint = true;
+      modeLabel = "dry";
+    }
+  } else if (has(POWER_KEY) && values[POWER_KEY] != null) {
+    cooling = Number(values[POWER_KEY]) === 2;
+  }
+  const isOn = powerIsOn(powerKey, values[powerKey]);
+  return { powerKey, cooling, skipSetpoint, modeLabel, isOn, modeNum: heatingMode };
 }
 
 function isRoomSensor(entry) {
@@ -152,15 +233,19 @@ function labelFor(entry) {
 // group. Device names are never used.
 function buildGroups(current) {
   const all = [...current.mirror.values()];
-  const candidates = all.filter(isValveCandidate);
-  const warmers = candidates.filter(isWarmer);
-  const entries = warmers.filter((entry) => Boolean(entry.room));
-  current.unassigned = warmers.length - entries.length;
-  current.unsupported = candidates.length - warmers.length;
+  const trvCandidates = all.filter(isValveCandidate);
+  const warmers = trvCandidates.filter(isWarmer);
+  const airConditioners = all.filter(isAirConditionerCandidate);
+  const controllers = [...warmers, ...airConditioners];
+  const entries = controllers.filter((entry) => Boolean(entry.room));
+  current.unassigned = controllers.length - entries.length;
+  current.unsupported = trvCandidates.length - warmers.length;
+  current.unsupportedAc = all.filter(isAirConditionerWithoutControl).length;
   entries.sort((a, b) => labelFor(a).localeCompare(labelFor(b)));
 
-  return entries.map((trv) => {
-    const inRoom = (entry) => trv.room && entry.room === trv.room;
+  return entries.map((device) => {
+    const kind = isAirConditionerCandidate(device) ? "ac" : "trv";
+    const inRoom = (entry) => device.room && entry.room === device.room;
     const sensorIds = all.filter(
       (entry) => inRoom(entry) && isRoomSensor(entry),
     ).map((entry) => entry.id);
@@ -168,10 +253,12 @@ function buildGroups(current) {
       (entry) => inRoom(entry) && isContact(entry),
     ).map((entry) => entry.id);
 
-    const previous = current.groups.find((group) => group.id === trv.id);
+    const previous = current.groups.find((group) => group.id === device.id);
     return {
-      id: trv.id,
-      room: trv.room,
+      id: device.id,
+      kind,
+      powerKey: kind === "ac" ? powerKeyFor(device) : POWER_KEY,
+      room: device.room,
       sensorIds,
       windowIds,
       note: sensorIds.length ? "" : "no room sensor in this room",
@@ -180,6 +267,8 @@ function buildGroups(current) {
       lastIssuedAt: previous ? previous.lastIssuedAt : 0,
       powerOverrideUntil: previous ? previous.powerOverrideUntil : 0,
       lastIssuedPower: previous ? previous.lastIssuedPower : null,
+      acForcedOff: previous ? Boolean(previous.acForcedOff) : false,
+      acRestore: previous ? previous.acRestore : null,
       windowOpen: previous && previous.info ? previous.info.windowOpen : false,
       info: null,
     };
@@ -191,22 +280,23 @@ function buildGroups(current) {
 // The room sensor is the source of truth. If it is warmer than the TRV thinks,
 // the TRV's setpoint must come down by the same amount: the valve switches off
 // earlier in its own frame of reference, but the room lands on the target.
-function compute(current, trv, trvTemp, roomTemp) {
+function compute(current, device, deviceTemp, roomTemp, baseTarget = current.cfg.target,
+  minDefault = 5, maxDefault = 35) {
   const cfg = current.cfg;
-  const correction = trvTemp == null
+  const correction = deviceTemp == null
     ? 0
-    : clamp(roomTemp - trvTemp, cfg.minCorrection, cfg.maxCorrection);
-  const snapped = Math.round((cfg.target - correction) / cfg.step) * cfg.step;
-  const values = (trv && trv.values) || {};
+    : clamp(roomTemp - deviceTemp, cfg.minCorrection, cfg.maxCorrection);
+  const snapped = Math.round((baseTarget - correction) / cfg.step) * cfg.step;
+  const values = (device && device.values) || {};
   const low = temperature(values.min_target_temp);
   const high = temperature(values.max_target_temp);
   const target = Math.round(clamp(
     snapped,
-    Math.max(5, low === null ? 5 : low),
-    Math.min(35, high === null ? 35 : high),
+    Math.max(minDefault, low === null ? minDefault : low),
+    Math.min(maxDefault, high === null ? maxDefault : high),
   ) * 100) / 100;
   // Report the correction actually applied after step rounding.
-  return { correction: Math.round((cfg.target - target) * 100) / 100, target };
+  return { correction: Math.round((baseTarget - target) * 100) / 100, target };
 }
 
 function formatTemp(value) {
@@ -224,17 +314,21 @@ function summaryFor(current) {
     openWindows: [],
     waiting: 0,
     overridden: 0,
+    coolingGroups: 0,
+    heatingGroups: 0,
   };
 
   for (const group of current.groups) {
-    const trv = current.mirror.get(group.id);
+    const device = current.mirror.get(group.id);
+    const isAc = group.kind === "ac";
+    const ac = isAc && device ? acInfo(device, group.powerKey) : null;
     const sensorTemps = group.sensorIds.map((id) => {
       const sensor = current.mirror.get(id);
       return sensor ? temperature(sensor.values.temperature) : null;
     });
     const roomTemp = average(sensorTemps);
-    const trvTemp = trv ? temperature(trv.values.temperature) : null;
-    const available = Boolean(trv) && roomTemp !== null;
+    const deviceTemp = device ? temperature(device.values.temperature) : null;
+    const available = Boolean(device) && roomTemp !== null;
     const windowOpen = group.windowIds.some((id) => {
       const contact = current.mirror.get(id);
       return Boolean(contact && contact.values.contact === true);
@@ -242,31 +336,88 @@ function summaryFor(current) {
     const now = Number(current.now());
     const overridden = group.overrideUntil > now;
     const powerOverride = group.powerOverrideUntil > now;
-    const computed = available ? compute(current, trv, trvTemp, roomTemp) : null;
+    const cooling = Boolean(isAc && ac &&
+      (ac.cooling || (group.acForcedOff && group.acRestore && group.acRestore.mode === 2)));
+    if (isAc && cooling) summary.coolingGroups++;
+    else summary.heatingGroups++;
+    const baseTarget = cooling && current.cfg.coolingTarget !== null
+      ? current.cfg.coolingTarget
+      : current.cfg.target;
+    const computed = available
+      ? (isAc
+        ? compute(current, device, deviceTemp, roomTemp, baseTarget, AC_MIN_TEMP, AC_MAX_TEMP)
+        : compute(current, device, deviceTemp, roomTemp))
+      : null;
+    const word = isAc && ac && ac.cooling ? "cooling" : "heating";
     const wasOpen = group.windowOpen;
     if (windowOpen !== wasOpen) {
       log("info", `${group.room}: ${windowOpen
-        ? "window open — heating off"
-        : `window closed — heating back on at ${formatTemp(computed ? computed.target : current.cfg.target)}°C`}`);
+        ? `window open — ${word} off`
+        : `window closed — ${word} back on at ${formatTemp(computed ? computed.target : baseTarget)}°C`}`);
     }
 
-    // A hand change wins over corrections, but not over the safety off: an open
-    // window or the master switch always cuts power to the valve.
-    const havePower = trv ? temperature(trv.values[POWER_KEY]) : null;
-    const wantPower = trv ? (windowOpen || !current.enabled ? 0 : 1) : null;
-    if (wantPower !== null && havePower !== wantPower && !powerOverride) {
-      current.api.setDeviceValue(group.id, POWER_KEY, wantPower);
-      trv.values[POWER_KEY] = wantPower;
-      group.lastIssuedPower = wantPower;
+    let powerNow = null;
+    let isOffNow = false;
+    if (isAc && device && ac) {
+      const forcedOff = windowOpen || !current.enabled;
+      const currentOn = ac.isOn;
+      if (forcedOff) {
+        if (currentOn === true && !powerOverride) {
+          if (!group.acForcedOff) {
+            group.acRestore = {
+              wasOn: true,
+              mode: group.powerKey === "heating_mode" ? (ac.modeNum || 3) : null,
+            };
+          }
+          const offValue = group.powerKey === "on" ? false : 0;
+          current.api.setDeviceValue(group.id, group.powerKey, offValue);
+          device.values[group.powerKey] = offValue;
+          group.lastIssuedPower = offValue;
+          group.acForcedOff = true;
+        } else if (currentOn === false && !group.acForcedOff) {
+          group.acForcedOff = true;
+          group.acRestore = { wasOn: false, mode: null };
+        }
+      } else if (group.acForcedOff) {
+        const wasOn = Boolean(group.acRestore && group.acRestore.wasOn);
+        if (!powerOverride) {
+          if (wasOn && currentOn !== true) {
+            const onValue = group.powerKey === "on"
+              ? true
+              : group.powerKey === "heating_mode" ? (group.acRestore.mode || 3) : 1;
+            current.api.setDeviceValue(group.id, group.powerKey, onValue);
+            device.values[group.powerKey] = onValue;
+            group.lastIssuedPower = onValue;
+          }
+          group.acForcedOff = false;
+          group.acRestore = null;
+        }
+      }
+      const onAfter = powerIsOn(group.powerKey, device.values[group.powerKey]);
+      isOffNow = onAfter === false;
+      powerNow = onAfter === null ? null : onAfter ? 1 : 0;
+    } else {
+      // A hand change wins over corrections, but not over the safety off: an
+      // open window or the master switch always cuts power to the valve.
+      const havePower = device ? temperature(device.values[POWER_KEY]) : null;
+      const wantPower = device ? (windowOpen || !current.enabled ? 0 : 1) : null;
+      if (wantPower !== null && havePower !== wantPower && !powerOverride) {
+        current.api.setDeviceValue(group.id, POWER_KEY, wantPower);
+        device.values[POWER_KEY] = wantPower;
+        group.lastIssuedPower = wantPower;
+      }
+      powerNow = device ? temperature(device.values[POWER_KEY]) : null;
+      isOffNow = powerNow === 0;
     }
 
-    const powerNow = trv ? temperature(trv.values[POWER_KEY]) : null;
+    const skipSetpoint = Boolean(isAc && ac && ac.skipSetpoint);
+    const powerBlocked = isAc ? isOffNow : powerNow === 0;
     const canCorrect = current.enabled && !windowOpen && available && !overridden &&
-      !powerOverride && powerNow !== 0;
-    const paused = !current.enabled || windowOpen || powerNow === 0 || powerOverride;
-    if (trv && canCorrect) {
+      !powerOverride && !powerBlocked && !skipSetpoint;
+    const paused = !current.enabled || windowOpen || powerBlocked || powerOverride || skipSetpoint;
+    if (device && canCorrect) {
       const wanted = computed.target;
-      const have = temperature(trv.values[TARGET_KEY]);
+      const have = temperature(device.values[TARGET_KEY]);
       const inEffect = group.lastIssued !== null &&
         Math.abs(group.lastIssued - wanted) <= current.cfg.echoTolerance;
       const closeEnough = have !== null &&
@@ -275,11 +426,22 @@ function summaryFor(current) {
         current.api.setDeviceValue(group.id, TARGET_KEY, wanted);
         group.lastIssued = wanted;
         group.lastIssuedAt = now;
-        trv.values[TARGET_KEY] = wanted; // optimistic; the echo confirms it
+        device.values[TARGET_KEY] = wanted; // optimistic; the echo confirms it
       }
     }
 
-    group.info = { windowOpen, paused, roomTemp, trvTemp, result: computed, canCorrect };
+    group.info = {
+      windowOpen,
+      paused,
+      roomTemp,
+      trvTemp: deviceTemp,
+      result: computed,
+      canCorrect,
+      isAc,
+      cooling,
+      skipSetpoint,
+      modeLabel: ac ? ac.modeLabel : "",
+    };
     summary.rooms.push(group.room);
     if (available) {
       summary.temperatures.push(roomTemp);
@@ -292,20 +454,25 @@ function summaryFor(current) {
     if (!available) summary.waiting++;
     if (overridden) summary.overridden++;
 
-    const valveName = trv && trv.name ? trv.name : group.id;
-    const effectiveSet = temperature(trv && trv.values[TARGET_KEY]);
+    const deviceName = device && device.name ? device.name : group.id;
+    const effectiveSet = temperature(device && device.values[TARGET_KEY]);
     const roomState = !available ? "Wait"
       : powerOverride ? "Manual"
-      : powerNow === 0 || windowOpen || !current.enabled ? "Off"
-      : overridden ? "Manual" : "Heat";
-    let detail = `${group.room} · ${valveName}: room ${formatTemp(roomTemp)}°C`;
+      : isOffNow || windowOpen || !current.enabled ? "Off"
+      : overridden ? "Manual"
+      : skipSetpoint ? "Paused"
+      : cooling ? "Cool" : "Heat";
+    let detail = `${group.room} · ${deviceName}: room ${formatTemp(roomTemp)}°C`;
     if (!available) detail += ` — waiting (${group.note || "no temperature reading"})`;
     else if (powerOverride) detail += " — power changed by hand, left alone";
     else if (overridden) detail += " — setpoint changed by hand, left alone";
-    else if (windowOpen) detail += " — window open, heating off";
+    else if (windowOpen) detail += ` — window open, ${word} off`;
     else if (!current.enabled) detail += " — paused from the app";
-    else {
-      detail += `, valve reads ${formatTemp(trvTemp)}°C → set to ${formatTemp(computed.target)}°C`;
+    else if (skipSetpoint) {
+      detail += ` — ${ac && ac.modeLabel ? ac.modeLabel + ", " : ""}setpoint not adjusted`;
+    } else {
+      const readingWord = isAc ? "unit" : "valve";
+      detail += `, ${readingWord} reads ${formatTemp(deviceTemp)}°C → set to ${formatTemp(computed.target)}°C`;
       if (Math.abs(computed.correction) > 0.01) {
         detail += ` (sensor offset ${formatTemp(computed.correction)}°C from the room target)`;
       }
@@ -314,11 +481,11 @@ function summaryFor(current) {
     summary.roomRows.push({
       room: group.room,
       now: formatTemp(roomTemp),
-      set: powerNow === 0 ? "Off" : !available ? "—"
+      set: isOffNow ? "Off" : !available ? "—"
         : formatTemp(effectiveSet === null ? (computed ? computed.target : null) : effectiveSet),
       state: roomState,
-      valve: valveName,
-      reading: formatTemp(trvTemp),
+      valve: deviceName,
+      reading: formatTemp(deviceTemp),
       offset: computed ? formatTemp(computed.correction) : "—",
       detail,
     });
@@ -329,16 +496,48 @@ function summaryFor(current) {
       `${current.unassigned} thermostat${current.unassigned === 1 ? "" : "s"} without a room — assign rooms in the app`,
     );
   }
+  if (current.unsupportedAc > 0) {
+    summary.details.push(
+      `${current.unsupportedAc} air conditioner${current.unsupportedAc === 1 ? "" : "s"} without a power control — left alone`,
+    );
+  }
   summary.allPaused = current.groups.length > 0 &&
     current.groups.every((group) => group.info.paused);
   return summary;
 }
 
+function actionWord(summary) {
+  if (summary.coolingGroups > 0 && summary.heatingGroups > 0) return "climate";
+  if (summary.coolingGroups > 0) return "cooling";
+  return "heating";
+}
+
+function capitalized(word) {
+  return word.charAt(0).toUpperCase() + word.slice(1);
+}
+
+function offNoun(current) {
+  return current.groups.some((group) => group.kind === "ac") ? "climate" : "valves";
+}
+
+function summaryTarget(current, summary) {
+  if (summary.coolingGroups > 0 && summary.heatingGroups === 0 &&
+      current.cfg.coolingTarget !== null) {
+    return current.cfg.coolingTarget;
+  }
+  return current.cfg.target;
+}
+
 function subtitleFor(current, summary) {
-  if (!current.enabled) return `Paused — valves off, ${formatTemp(current.cfg.target)}°C target kept`;
+  if (!current.enabled) {
+    return `Paused — ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
+  }
   if (!current.groups.length) {
     if (current.unsupported > 0) {
       return `No controllable thermostats — ${current.unsupported} TRV${current.unsupported === 1 ? " lacks" : "s lack"} a heating switch`;
+    }
+    if (current.unsupportedAc > 0) {
+      return `No controllable thermostats — ${current.unsupportedAc} air conditioner${current.unsupportedAc === 1 ? " lacks" : "s lack"} a power control`;
     }
     return current.unassigned > 0
       ? `No rooms ready — ${current.unassigned} thermostat${current.unassigned === 1 ? "" : "s"} without a room`
@@ -347,29 +546,34 @@ function subtitleFor(current, summary) {
   if (summary.waiting === current.groups.length) return "Waiting for room sensors";
 
   const controlled = current.groups.length - summary.waiting;
+  const target = formatTemp(summaryTarget(current, summary));
   const scope = summary.waiting
-    ? `Correcting ${controlled} of ${current.groups.length} rooms to ${formatTemp(current.cfg.target)}°C`
-    : `Correcting ${current.groups.length} room${current.groups.length === 1 ? "" : "s"} to ${formatTemp(current.cfg.target)}°C`;
+    ? `Correcting ${controlled} of ${current.groups.length} rooms to ${target}°C`
+    : `Correcting ${current.groups.length} room${current.groups.length === 1 ? "" : "s"} to ${target}°C`;
   const unassignedNote = current.unassigned > 0
     ? ` — ${current.unassigned} thermostat${current.unassigned === 1 ? "" : "s"} without a room`
     : "";
+  const word = actionWord(summary);
   if (summary.openWindows.length) {
-    return `${scope} — ${summary.openWindows.length} window open, heating off${unassignedNote}`;
+    return `${scope} — ${summary.openWindows.length} window open, ${word} off${unassignedNote}`;
   }
   if (summary.overridden) return `${scope} — ${summary.overridden} target set by hand${unassignedNote}`;
   return `${scope}${unassignedNote}`;
 }
 
 function statusText(current, summary) {
-  const target = formatTemp(current.cfg.target);
-  if (!current.enabled) return `Away — valves off, ${target}°C target kept`;
+  const target = formatTemp(summaryTarget(current, summary));
+  const word = capitalized(actionWord(summary));
+  if (!current.enabled) {
+    return `Away — ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
+  }
   if (!current.groups.length) return "Waiting for thermostats";
   if (summary.waiting === current.groups.length) return "Waiting for room sensors";
   if (summary.openWindows.length) {
-    return `Heating off — ${summary.openWindows.length} window open`;
+    return `${word} off — ${summary.openWindows.length} window open`;
   }
-  if (summary.allPaused) return "Heating off — changed by hand";
-  return `Heating to ${target}°C`;
+  if (summary.allPaused) return `${word} off — changed by hand`;
+  return `${word} to ${target}°C`;
 }
 
 function publish(current) {
@@ -380,8 +584,8 @@ function publish(current) {
     status_text: statusText(current, summary),
     state: !current.groups.length || summary.waiting === current.groups.length
       ? "waiting"
-      : summary.allPaused ? "paused" : "heating",
-    target_temp: current.cfg.target,
+      : summary.allPaused ? "paused" : actionWord(summary),
+    target_temp: summaryTarget(current, summary),
     rooms: summary.rooms.join(", ") || "—",
     details: summary.details.join("\n") || "No rooms detected yet",
     room_rows: summary.roomRows,
@@ -424,11 +628,12 @@ function handleEvent(current, event) {
   if (!current.groups.some((group) => group.id === id ||
       group.sensorIds.includes(id) || group.windowIds.includes(id))) return;
   const before = current.mirror.get(id);
+  const group = current.groups.find((entry) => entry.id === id);
+  const powerKey = group ? group.powerKey : POWER_KEY;
   const previous = before && before.values[TARGET_KEY];
-  const previousPower = before && before.values[POWER_KEY];
+  const previousPower = before && before.values[powerKey];
   noteMirror(current, event);
 
-  const group = current.groups.find((entry) => entry.id === id);
   const now = Number(current.now());
   if (group && event.state && TARGET_KEY in event.state) {
     const incoming = temperature(event.state[TARGET_KEY]);
@@ -441,20 +646,22 @@ function handleEvent(current, event) {
     if (incoming != null && prior != null && incoming !== prior && !echo && !recentWrite) {
       group.overrideUntil = now + current.cfg.overrideMs;
       group.lastIssued = null;
-      log("info", `${group.room}: TRV target changed to ${incoming}°C by hand — leaving it alone`);
+      log("info", `${group.room}: ${group.kind === "ac" ? "unit" : "TRV"} target changed to ${incoming}°C by hand — leaving it alone`);
     }
   }
-  if (group && event.state && POWER_KEY in event.state) {
-    const incomingPower = temperature(event.state[POWER_KEY]);
-    const issuedPower = group.lastIssuedPower;
+  if (group && event.state && powerKey in event.state) {
+    const incomingPower = powerIsOn(powerKey, event.state[powerKey]);
+    const priorPower = powerIsOn(powerKey, previousPower);
+    const issuedPower = powerIsOn(powerKey, group.lastIssuedPower);
     // lastIssuedPower is in-memory and empty after a restart. Compare against
     // the mirrored value too, so the first power report after a restart is not
-    // mistaken for someone turning the valve by hand.
-    if (incomingPower != null && (previousPower != null && incomingPower !== previousPower) &&
-        (issuedPower === null || incomingPower !== issuedPower)) {
+    // mistaken for someone turning the unit by hand.
+    if (incomingPower !== null && priorPower !== null && incomingPower !== priorPower &&
+        incomingPower !== issuedPower) {
       group.powerOverrideUntil = now + current.cfg.overrideMs;
       group.lastIssuedPower = null;
-      log("info", `${group.room}: heating switched ${incomingPower === 0 ? "off" : "on"} by hand — leaving it alone`);
+      const what = group.kind === "ac" ? "air conditioner" : "heating";
+      log("info", `${group.room}: ${what} switched ${incomingPower ? "on" : "off"} by hand — leaving it alone`);
     }
   }
   publish(current);
@@ -472,6 +679,7 @@ function start(config, api) {
     groups: [],
     unassigned: 0,
     unsupported: 0,
+    unsupportedAc: 0,
     enabled: readEnabled(),
     subtitle: "Waiting for the hub's device list",
     timer: null,
@@ -523,17 +731,20 @@ function start(config, api) {
         const message = !first
           ? current.unassigned > 0
             ? `${current.unassigned} thermostat${current.unassigned === 1 ? "" : "s"} without a room — assign rooms in the app.`
-            : "No thermostats with a target temperature found. Give your TRVs a room in the app."
+            : current.unsupportedAc > 0
+              ? `${current.unsupportedAc} air conditioner${current.unsupportedAc === 1 ? "" : "s"} without a power control.`
+              : "No thermostats with a target temperature found. Give your TRVs a room in the app."
           : first.info && first.info.windowOpen
-            ? "Window open — heating is off in every room."
+            ? `Window open — ${first.info.cooling ? "cooling" : "heating"} is off in every room.`
             : first.note || "Waiting for temperature readings.";
         return { ok: false, message };
       }
       const info = ready[0].info;
       const prefix = ready.length > 1 ? `${ready.length} rooms ready. ` : "";
+      const label = info.isAc ? "unit" : "TRV";
       return {
         ok: true,
-        message: `${prefix}Room ${formatTemp(info.roomTemp)}°C, TRV ${formatTemp(info.trvTemp)}°C — correction ${formatTemp(info.result.correction)}°C, TRV target ${formatTemp(info.result.target)}°C.`,
+        message: `${prefix}Room ${formatTemp(info.roomTemp)}°C, ${label} ${formatTemp(info.trvTemp)}°C — correction ${formatTemp(info.result.correction)}°C, ${label} target ${formatTemp(info.result.target)}°C.`,
       };
     }),
   );
