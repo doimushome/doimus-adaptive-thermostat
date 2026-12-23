@@ -100,6 +100,10 @@ function readConfig(raw) {
     intervalMs: Math.max(10, num(cfg.interval_seconds, 60)) * 1000,
     overrideMs: Math.max(0, num(cfg.override_minutes, 30)) * 60000,
     echoTolerance: Math.max(0, num(cfg.echo_tolerance_c, 0.25)),
+    followPresence: cfg.follow_presence === true || cfg.follow_presence === "true",
+    awayMode: cfg.away_mode === "off" ? "off" : "eco",
+    awayTarget: clamp(num(cfg.away_temperature_c, 16), 5, 35),
+    awayCoolingTarget: clamp(num(cfg.away_cooling_target_c, 28), 5, 35),
   };
 }
 
@@ -112,7 +116,7 @@ function noteMirror(current, device) {
   if (!id) return;
   let entry = current.mirror.get(id);
   if (!entry) {
-    entry = { id, name: "", type: "", room: "", capabilities: [], values: {}, virtual: false };
+    entry = { id, name: "", type: "", room: "", capabilities: [], values: {}, virtual: false, personId: "" };
     current.mirror.set(id, entry);
   }
   if (device.name !== undefined) entry.name = String(device.name);
@@ -120,6 +124,9 @@ function noteMirror(current, device) {
   if (typeof device.room === "string") entry.room = device.room.trim();
   if (device.metadata && device.metadata.virtual !== undefined) {
     entry.virtual = Boolean(device.metadata.virtual);
+  }
+  if (device.metadata && typeof device.metadata.person_id === "string") {
+    entry.personId = device.metadata.person_id;
   }
   if (Array.isArray(device.capabilities)) entry.capabilities = device.capabilities.slice();
   if (device.state && typeof device.state === "object") {
@@ -224,6 +231,32 @@ function isContact(entry) {
   return !entry.virtual && reports(entry, "contact");
 }
 
+// Mirrors the hub's presence aggregator: only presence feeders count, so the
+// away option cannot trip on a home that has no presence sensors at all.
+function isPresenceFeeder(entry) {
+  return entry.capabilities.includes("occupancy") &&
+    (entry.capabilities.includes("presence_feeder") ||
+      entry.capabilities.includes("rssi") || Boolean(entry.personId));
+}
+
+// 0 when nobody is home, null when the option is off or the count is unknown.
+function peopleHomeCount(current) {
+  if (!current.cfg.followPresence) return null;
+  const all = [...current.mirror.values()];
+  if (!all.some(isPresenceFeeder)) return null;
+  let known = false;
+  let count = 0;
+  for (const entry of all.filter((candidate) => candidate.capabilities.includes("people_home"))) {
+    const raw = entry.values.people_home;
+    if (raw === undefined || raw === null) continue;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) continue;
+    known = true;
+    count += n;
+  }
+  return known ? count : null;
+}
+
 function labelFor(entry) {
   return [entry.room, entry.name || entry.id].filter(Boolean).join(" · ");
 }
@@ -316,7 +349,14 @@ function summaryFor(current) {
     overridden: 0,
     coolingGroups: 0,
     heatingGroups: 0,
+    away: false,
+    awayEco: false,
   };
+  const away = peopleHomeCount(current) === 0;
+  const awayEco = away && current.enabled && current.cfg.awayMode === "eco";
+  const enabled = current.enabled && !(away && !awayEco);
+  summary.away = away;
+  summary.awayEco = awayEco;
 
   for (const group of current.groups) {
     const device = current.mirror.get(group.id);
@@ -340,13 +380,15 @@ function summaryFor(current) {
       (ac.cooling || (group.acForcedOff && group.acRestore && group.acRestore.mode === 2)));
     if (isAc && cooling) summary.coolingGroups++;
     else summary.heatingGroups++;
-    const baseTarget = cooling && current.cfg.coolingTarget !== null
-      ? current.cfg.coolingTarget
-      : current.cfg.target;
+    const baseTarget = awayEco
+      ? (cooling ? current.cfg.awayCoolingTarget : current.cfg.awayTarget)
+      : cooling && current.cfg.coolingTarget !== null
+        ? current.cfg.coolingTarget
+        : current.cfg.target;
     const computed = available
       ? (isAc
         ? compute(current, device, deviceTemp, roomTemp, baseTarget, AC_MIN_TEMP, AC_MAX_TEMP)
-        : compute(current, device, deviceTemp, roomTemp))
+        : compute(current, device, deviceTemp, roomTemp, baseTarget))
       : null;
     const word = isAc && ac && ac.cooling ? "cooling" : "heating";
     const wasOpen = group.windowOpen;
@@ -359,10 +401,10 @@ function summaryFor(current) {
     let powerNow = null;
     let isOffNow = false;
     if (isAc && device && ac) {
-      const forcedOff = windowOpen || !current.enabled;
+      const forcedOff = windowOpen || !enabled;
       const currentOn = ac.isOn;
       if (forcedOff) {
-        if (currentOn === true && !powerOverride) {
+        if (currentOn === true) {
           if (!group.acForcedOff) {
             group.acRestore = {
               wasOn: true,
@@ -398,10 +440,10 @@ function summaryFor(current) {
       powerNow = onAfter === null ? null : onAfter ? 1 : 0;
     } else {
       // A hand change wins over corrections, but not over the safety off: an
-      // open window or the master switch always cuts power to the valve.
+      // open window, Away or the master switch always cuts power to the valve.
       const havePower = device ? temperature(device.values[POWER_KEY]) : null;
-      const wantPower = device ? (windowOpen || !current.enabled ? 0 : 1) : null;
-      if (wantPower !== null && havePower !== wantPower && !powerOverride) {
+      const wantPower = device ? (windowOpen || !enabled ? 0 : 1) : null;
+      if (wantPower !== null && havePower !== wantPower && (wantPower === 0 || !powerOverride)) {
         current.api.setDeviceValue(group.id, POWER_KEY, wantPower);
         device.values[POWER_KEY] = wantPower;
         group.lastIssuedPower = wantPower;
@@ -412,9 +454,9 @@ function summaryFor(current) {
 
     const skipSetpoint = Boolean(isAc && ac && ac.skipSetpoint);
     const powerBlocked = isAc ? isOffNow : powerNow === 0;
-    const canCorrect = current.enabled && !windowOpen && available && !overridden &&
+    const canCorrect = enabled && !windowOpen && available && !overridden &&
       !powerOverride && !powerBlocked && !skipSetpoint;
-    const paused = !current.enabled || windowOpen || powerBlocked || powerOverride || skipSetpoint;
+    const paused = !enabled || windowOpen || powerBlocked || powerOverride || skipSetpoint;
     if (device && canCorrect) {
       const wanted = computed.target;
       const have = temperature(device.values[TARGET_KEY]);
@@ -457,17 +499,20 @@ function summaryFor(current) {
     const deviceName = device && device.name ? device.name : group.id;
     const effectiveSet = temperature(device && device.values[TARGET_KEY]);
     const roomState = !available ? "Wait"
+      : windowOpen || !enabled ? "Off"
       : powerOverride ? "Manual"
-      : isOffNow || windowOpen || !current.enabled ? "Off"
+      : isOffNow ? "Off"
       : overridden ? "Manual"
       : skipSetpoint ? "Paused"
+      : awayEco ? "Eco"
       : cooling ? "Cool" : "Heat";
     let detail = `${group.room} · ${deviceName}: room ${formatTemp(roomTemp)}°C`;
     if (!available) detail += ` — waiting (${group.note || "no temperature reading"})`;
-    else if (powerOverride) detail += " — power changed by hand, left alone";
-    else if (overridden) detail += " — setpoint changed by hand, left alone";
     else if (windowOpen) detail += ` — window open, ${word} off`;
     else if (!current.enabled) detail += " — paused from the app";
+    else if (away && !awayEco) detail += " — away, nobody home";
+    else if (powerOverride) detail += " — power changed by hand, left alone";
+    else if (overridden) detail += " — setpoint changed by hand, left alone";
     else if (skipSetpoint) {
       detail += ` — ${ac && ac.modeLabel ? ac.modeLabel + ", " : ""}setpoint not adjusted`;
     } else {
@@ -476,6 +521,7 @@ function summaryFor(current) {
       if (Math.abs(computed.correction) > 0.01) {
         detail += ` (sensor offset ${formatTemp(computed.correction)}°C from the room target)`;
       }
+      if (awayEco) detail += " — eco, nobody home";
     }
     summary.details.push(detail);
     summary.roomRows.push({
@@ -521,6 +567,12 @@ function offNoun(current) {
 }
 
 function summaryTarget(current, summary) {
+  if (summary.away && summary.awayEco) {
+    if (summary.coolingGroups > 0 && summary.heatingGroups === 0) {
+      return current.cfg.awayCoolingTarget;
+    }
+    return current.cfg.awayTarget;
+  }
   if (summary.coolingGroups > 0 && summary.heatingGroups === 0 &&
       current.cfg.coolingTarget !== null) {
     return current.cfg.coolingTarget;
@@ -542,6 +594,12 @@ function subtitleFor(current, summary) {
     return current.unassigned > 0
       ? `No rooms ready — ${current.unassigned} thermostat${current.unassigned === 1 ? "" : "s"} without a room`
       : "No thermostats found — give your TRVs a room";
+  }
+  if (summary.away && current.enabled) {
+    if (summary.awayEco) {
+      return `Eco — nobody home, holding ${formatTemp(summaryTarget(current, summary))}°C`;
+    }
+    return `Away — nobody home, ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
   }
   if (summary.waiting === current.groups.length) return "Waiting for room sensors";
 
@@ -568,6 +626,12 @@ function statusText(current, summary) {
     return `Away — ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
   }
   if (!current.groups.length) return "Waiting for thermostats";
+  if (summary.away && current.enabled) {
+    if (summary.awayEco) {
+      return `Eco — nobody home, holding ${formatTemp(summaryTarget(current, summary))}°C`;
+    }
+    return `Away — nobody home, ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
+  }
   if (summary.waiting === current.groups.length) return "Waiting for room sensors";
   if (summary.openWindows.length) {
     return `${word} off — ${summary.openWindows.length} window open`;
@@ -625,9 +689,11 @@ function publish(current) {
 function handleEvent(current, event) {
   if (!current || current.stopped || !event || !event.deviceId) return;
   const id = String(event.deviceId);
-  if (!current.groups.some((group) => group.id === id ||
-      group.sensorIds.includes(id) || group.windowIds.includes(id))) return;
   const before = current.mirror.get(id);
+  const tracked = current.groups.some((group) => group.id === id ||
+    group.sensorIds.includes(id) || group.windowIds.includes(id)) ||
+    Boolean(before && before.capabilities.includes("people_home"));
+  if (!tracked) return;
   const group = current.groups.find((entry) => entry.id === id);
   const powerKey = group ? group.powerKey : POWER_KEY;
   const previous = before && before.values[TARGET_KEY];

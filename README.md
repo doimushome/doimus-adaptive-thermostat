@@ -36,12 +36,21 @@ No upstream code included.
   it was switched off.
 - **Away.** Turning the master switch off sends every TRV to Frost/Off and every
   AC to off, and keeps the room target untouched, so switching it back on
-  resumes the same target. To automate it, use presence rules on
-  `people-at-home`: `people_home` becomes `0` sets `on: false` on **Adaptive
-  Thermostat**, becomes `1` sets `on: true`. The card's Status row explains the
-  current state in plain words.
+  resumes the same target. Turn on **Away when nobody is home** and the
+  processor follows the hub's `people-at-home` aggregate automatically: when
+  `people_home` reaches 0 it switches to Away, and when someone returns it
+  resumes. **Away mode** picks what Away does: **Eco** (the default) holds the
+  Away targets — 16 °C for heating, 28 °C for cooling ACs — instead of turning
+  off, while **Off** sends every unit to Frost/Off and keeps the Room target.
+  Away is ignored while no presence sensor feeds the aggregate, so a home
+  without presence sensors never gets stuck in Away. You can also automate the
+  master switch with presence rules on `people-at-home`: `people_home` becomes
+  `0` sets `on: false` on **Adaptive Thermostat**, becomes `1` sets `on: true`.
+  The card's Status row explains the current state in plain words.
 - **Manual override.** A hand change on a TRV or AC leaves that room alone for
-  the override period. Echoes of our own commands do not count.
+  the override period. Echoes of our own commands do not count. The safety off
+  (an open contact, Away, or the master switch) still wins over a hand power
+  change.
 - Writes `target_temp` and each device's own power/mode key, only on devices
   declaring them. The card separates the **room target** you asked for from the
   **setpoint** sent to each unit; they differ when a sensor offset is applied.

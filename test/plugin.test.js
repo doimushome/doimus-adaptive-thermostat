@@ -114,6 +114,28 @@ function contact(open, id = "window-1", roomName) {
   };
 }
 
+function presenceFeeder(occupied = true) {
+  return {
+    id: "presence-1",
+    name: "Phone",
+    type: "sensor",
+    capabilities: ["occupancy", "presence_feeder"],
+    state: { occupancy: occupied ? 1 : 0 },
+    metadata: { virtual: true, person_id: "alex" },
+  };
+}
+
+function peopleAtHome(count) {
+  return {
+    id: "people-at-home",
+    name: "People at home",
+    type: "sensor",
+    capabilities: ["people_home"],
+    state: { people_home: count },
+    metadata: { virtual: true, hidden: true },
+  };
+}
+
 function daikinAc(overrides = {}, roomName = "Living room") {
   return {
     id: "daikin-ac",
@@ -284,6 +306,21 @@ describe("power state and manual control", () => {
       { id: "trv-1", key: "heating_state", value: 0 },
     ]);
     assert.strictEqual(h.status().room_rows[0].state, "Off");
+    plugin.stop();
+  });
+
+  test("an open window cuts power even after a hand power change", () => {
+    const h = boot();
+    plugin.__setNow(() => Date.now() + 10000);
+    h.emit(event("trv-1", { heating_state: 0 }));
+    h.emit(event("trv-1", { heating_state: 1 }));
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Off");
+    assert.match(h.status().room_rows[0].detail, /window open, heating off/);
     plugin.stop();
   });
 
@@ -862,6 +899,25 @@ describe("air conditioners", () => {
     plugin.stop();
   });
 
+  test("an open window cuts AC power even after a hand power change", () => {
+    const h = harness(BASE, [
+      daikinAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    plugin.__setNow(() => Date.now() + 10000);
+    h.emit(event("daikin-ac", { on: false }));
+    h.emit(event("daikin-ac", { on: true }));
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
+      { id: "daikin-ac", key: "on", value: false },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Off");
+    plugin.stop();
+  });
+
   test("fan-only and auto-range modes do not rewrite the setpoint", () => {
     const fan = harness(BASE, [
       daikinAc({ mode: 1, temperature: 26, target_temp: 23 }),
@@ -909,6 +965,154 @@ describe("air conditioners", () => {
     const result = await h.action("testConfig");
     assert.strictEqual(result.ok, true);
     assert.match(result.message, /Room 26.5°C, unit 25°C — correction 1.5°C, unit target 22.5°C/);
+    plugin.stop();
+  });
+});
+
+describe("away with presence", () => {
+  test("off mode follows people_home when the away option is on", () => {
+    const cfg = { ...BASE, follow_presence: true, away_mode: "off" };
+    const h = harness(cfg, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(2),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    assert.strictEqual(h.status().state, "heating");
+
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+    assert.strictEqual(h.status().state, "paused");
+    assert.match(h.status().status_text, /^Away — nobody home/);
+    assert.match(h.subtitle(), /^Away — nobody home/);
+    assert.match(h.status().room_rows[0].detail, /away, nobody home/);
+
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 1 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 1 },
+    ]);
+    assert.strictEqual(h.status().state, "heating");
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
+    plugin.stop();
+  });
+
+  test("off mode pauses an AC and restores it when someone returns", () => {
+    const cfg = { ...BASE, follow_presence: true, away_mode: "off" };
+    const h = harness(cfg, [
+      onectaAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(1),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "on", value: false },
+    ]);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 2 }));
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "on", value: true },
+    ]);
+    plugin.stop();
+  });
+
+  test("eco mode holds the Away heating target instead of switching off", () => {
+    const cfg = { ...BASE, follow_presence: true };
+    const h = harness(cfg, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(2),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 14.5 },
+    ]);
+    assert.strictEqual(h.status().state, "heating");
+    assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
+    assert.strictEqual(h.subtitle(), "Eco — nobody home, holding 16°C");
+    assert.strictEqual(h.status().target_temp, 16);
+    assert.strictEqual(h.status().room_rows[0].state, "Eco");
+    assert.strictEqual(h.status().room_rows[0].set, "14.5");
+    assert.match(h.status().room_rows[0].detail, /set to 14\.5°C.*eco, nobody home/);
+
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 1 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 20.5 },
+    ]);
+    assert.strictEqual(h.status().state, "heating");
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
+    plugin.stop();
+  });
+
+  test("eco mode uses the Away cooling target for a cooling AC", () => {
+    const cfg = { ...BASE, follow_presence: true, away_cooling_target_c: 30 };
+    const h = harness(cfg, [
+      onectaAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(1),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "target_temp", value: 28.5 },
+    ]);
+    assert.strictEqual(h.status().state, "cooling");
+    assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 30°C");
+    assert.strictEqual(h.status().room_rows[0].state, "Eco");
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 1 }));
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "target_temp", value: 20.5 },
+    ]);
+    plugin.stop();
+  });
+
+  test("people_home zero is ignored when the option is off", () => {
+    const h = harness(BASE, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(2),
+      presenceFeeder(true),
+    ]);
+    plugin.start(BASE, h.api);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().state, "heating");
+    plugin.stop();
+  });
+
+  test("does not treat zero as away without a presence feeder", () => {
+    const cfg = { ...BASE, follow_presence: true };
+    const h = harness(cfg, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(0),
+    ]);
+    plugin.start(cfg, h.api);
+    h.clearCommands();
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().state, "heating");
     plugin.stop();
   });
 });
