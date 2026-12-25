@@ -455,11 +455,9 @@ function summaryFor(current) {
     heatingGroups: 0,
     away: false,
     awayEco: false,
-    weather: null,
     plannedTarget: null,
     planReason: "",
     plannedTargets: [],
-    planReasons: [],
   };
   const away = peopleHomeCount(current) === 0;
   const awayEco = away && current.enabled && current.cfg.awayMode === "eco";
@@ -468,6 +466,7 @@ function summaryFor(current) {
   summary.away = away;
   summary.awayEco = awayEco;
   summary.weather = weather;
+  let firstReason = "";
 
   for (const group of current.groups) {
     const device = current.mirror.get(group.id);
@@ -498,9 +497,9 @@ function summaryFor(current) {
         ? compute(current, device, deviceTemp, roomTemp, baseTarget, AC_MIN_TEMP, AC_MAX_TEMP)
         : compute(current, device, deviceTemp, roomTemp, baseTarget))
       : null;
-    if (!awayEco && current.enabled && Number.isFinite(baseTarget)) {
+    if (enabled && !awayEco) {
       summary.plannedTargets.push(baseTarget);
-      summary.planReasons.push(base.reason || "");
+      if (!firstReason && base.reason) firstReason = base.reason;
     }
     const word = isAc && ac && ac.cooling ? "cooling" : "heating";
     const wasOpen = group.windowOpen;
@@ -665,7 +664,7 @@ function summaryFor(current) {
     const first = summary.plannedTargets[0];
     if (summary.plannedTargets.every((value) => Math.abs(value - first) <= 0.01)) {
       summary.plannedTarget = first;
-      summary.planReason = summary.planReasons.find(Boolean) || "";
+      summary.planReason = firstReason;
     }
   }
   summary.allPaused = current.groups.length > 0 &&
@@ -778,7 +777,7 @@ function statusDevice(statePatch, subtitle) {
 function publish(current) {
   if (!current || current.stopped) return;
   const summary = summaryFor(current);
-  const weather = summary.weather || weatherInfo(current);
+  const weather = summary.weather;
   const details = summary.details.slice();
   if (weather.outdoor !== null || weather.forecastHigh !== null) {
     const bits = [];
