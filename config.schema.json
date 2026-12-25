@@ -101,6 +101,61 @@
         "maximum": 2,
         "advanced": true,
         "description": "Difference treated as an echo of our own command."
+      },
+      "precool_target_c": {
+        "type": "number",
+        "title": "Pre-cooling target (°C)",
+        "default": 23,
+        "minimum": 5,
+        "maximum": 35,
+        "advanced": true,
+        "description": "Cooler setpoint used during the pre-cooling window before a hot forecast peak."
+      },
+      "mild_outside_c": {
+        "type": "number",
+        "title": "Mild weather above (°C)",
+        "default": 15,
+        "minimum": 0,
+        "maximum": 35,
+        "advanced": true,
+        "description": "When it is at least this warm outside, heating aims lower."
+      },
+      "mild_drop_c": {
+        "type": "number",
+        "title": "Mild-weather heating drop (°C)",
+        "default": 2,
+        "minimum": 0,
+        "maximum": 8,
+        "advanced": true,
+        "description": "How much lower the heating target goes in mild weather."
+      },
+      "hot_forecast_c": {
+        "type": "number",
+        "title": "Hot forecast at or above (°C)",
+        "default": 28,
+        "minimum": 15,
+        "maximum": 50,
+        "advanced": true,
+        "description": "Today's forecast max that turns on pre-cooling during the window below."
+      },
+      "precool_start": {
+        "type": "string",
+        "title": "Pre-cooling starts at",
+        "default": "14:00",
+        "advanced": true
+      },
+      "precool_end": {
+        "type": "string",
+        "title": "Pre-cooling ends at",
+        "default": "17:00",
+        "advanced": true
+      },
+      "timezone": {
+        "type": "string",
+        "title": "Timezone",
+        "placeholder": "Europe/Rome",
+        "advanced": true,
+        "description": "IANA timezone used for the pre-cooling window. Empty uses the hub's timezone."
       }
     }
   }

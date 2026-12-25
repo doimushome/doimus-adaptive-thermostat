@@ -136,6 +136,28 @@ function peopleAtHome(count) {
   };
 }
 
+function weather(temp = 16) {
+  return {
+    id: "weather-core",
+    name: "Weather",
+    type: "sensor",
+    capabilities: ["temperature"],
+    state: { temperature: temp },
+    metadata: { virtual: true, hidden: true },
+  };
+}
+
+function forecast(max = 31, min = 20) {
+  return {
+    id: "weather-core-forecast-1",
+    name: "Forecast Day 1",
+    type: "sensor",
+    capabilities: ["temperature_max", "temperature_min"],
+    state: { temperature_max: max, temperature_min: min },
+    metadata: { virtual: true, hidden: true },
+  };
+}
+
 function daikinAc(overrides = {}, roomName = "Living room") {
   return {
     id: "daikin-ac",
@@ -215,7 +237,14 @@ describe("virtual coordinator", () => {
     const rows = card.metadata.ui.sections[0].rows;
     assert.deepStrictEqual(
       rows.map((r) => [r.type, r.key]),
-      [["value", "status_text"], ["value", "target_temp"], ["value", "temperature"], ["table", "room_rows"]],
+      [
+        ["value", "status_text"],
+        ["value", "target_temp"],
+        ["value", "temperature"],
+        ["value", "outdoor_temp"],
+        ["value", "forecast_high"],
+        ["table", "room_rows"],
+      ],
     );
     assert.strictEqual(card.metadata.ui.sections[0].title, undefined);
     assert.strictEqual(h.status().rooms, "Living room");
@@ -1113,6 +1142,208 @@ describe("away with presence", () => {
     plugin.__tick();
     assert.deepStrictEqual(h.commandsTo("trv-1"), []);
     assert.strictEqual(h.status().state, "heating");
+    plugin.stop();
+  });
+});
+
+describe("weather planning", () => {
+  test("mild outside lowers the heating target", () => {
+    const h = harness(BASE, [
+      weather(16),
+      forecast(20),
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 18.5 },
+    ]);
+    const status = h.status();
+    assert.strictEqual(status.status_text, "Heating to 20°C — mild outside (16°C)");
+    assert.strictEqual(status.target_temp, 22);
+    assert.strictEqual(status.outdoor_temp, 16);
+    assert.strictEqual(status.forecast_high, 20);
+    assert.strictEqual(h.subtitle(), "Correcting 1 room to 20°C — mild outside (16°C)");
+    assert.match(status.details, /^Weather: 16°C now, high 20°C, low 20°C\./);
+    assert.match(
+      status.room_rows[0].detail,
+      /room 21\.5°C, valve reads 20°C → set to 18\.5°C \(sensor offset 1\.5°C from the room target\) — mild outside \(16°C\)/,
+    );
+    plugin.stop();
+  });
+
+  test("cold weather keeps the normal heating target", () => {
+    const h = harness(BASE, [
+      weather(5),
+      forecast(8),
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 20.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Heating to 22°C — heating target (5°C outside)");
+    plugin.stop();
+  });
+
+  test("weather and forecast devices are never used as room sensors", () => {
+    const h = harness(BASE, [
+      { ...weather(16), room: "Living room" },
+      { ...forecast(20), room: "Living room" },
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    assert.strictEqual(h.status().temperature, 21.5);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 18.5 },
+    ]);
+    plugin.stop();
+  });
+
+  test("a weather event replans immediately", () => {
+    const h = harness(BASE, [
+      weather(5),
+      forecast(8),
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    assert.strictEqual(h.commandsTo("trv-1").at(-1).value, 20.5);
+    h.clearCommands();
+    h.emit(event("weather-core", { temperature: 16 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 18.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Heating to 20°C — mild outside (16°C)");
+    plugin.stop();
+  });
+
+  test("pre-cools inside the window before a hot forecast peak", () => {
+    const cfg = { ...BASE, cooling_target_c: 25, timezone: "UTC" };
+    const h = harness(cfg, [
+      weather(28),
+      forecast(31),
+      daikinAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(cfg, h.api);
+    plugin.__setNow(() => Date.parse("2026-12-20T10:00:00Z"));
+    plugin.__tick();
+    plugin.__setNow(() => Date.parse("2026-12-20T15:00:00Z"));
+    h.clearCommands();
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
+      { id: "daikin-ac", key: "target_temp", value: 21.5 },
+    ]);
+    assert.strictEqual(h.status().state, "cooling");
+    assert.strictEqual(h.status().status_text, "Cooling to 23°C — pre-cooling before a 31°C peak");
+    assert.match(h.status().room_rows[0].detail, /pre-cooling before a 31°C peak/);
+    assert.strictEqual(h.subtitle(), "Correcting 1 room to 23°C — pre-cooling before a 31°C peak");
+    plugin.stop();
+  });
+
+  test("uses the normal cooling target outside the pre-cooling window", () => {
+    const cfg = { ...BASE, cooling_target_c: 25, timezone: "UTC" };
+    const h = harness(cfg, [
+      weather(28),
+      forecast(31),
+      daikinAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(cfg, h.api);
+    plugin.__setNow(() => Date.parse("2026-12-20T15:00:00Z"));
+    plugin.__tick();
+    plugin.__setNow(() => Date.parse("2026-12-20T10:00:00Z"));
+    h.clearCommands();
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
+      { id: "daikin-ac", key: "target_temp", value: 23.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Cooling to 25°C — hot day ahead (max 31°C)");
+    plugin.stop();
+  });
+
+  test("lifts the cooling target on a mild forecast day", () => {
+    const cfg = { ...BASE, cooling_target_c: 25 };
+    const h = harness(cfg, [
+      weather(22),
+      forecast(24),
+      daikinAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(cfg, h.api);
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
+      { id: "daikin-ac", key: "target_temp", value: 24.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Cooling to 26°C — mild forecast (max 24°C)");
+    plugin.stop();
+  });
+
+  test("away eco skips weather planning and restores the planned target on arrival", () => {
+    const cfg = { ...BASE, follow_presence: true };
+    const h = harness(cfg, [
+      weather(16),
+      forecast(20),
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(2),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    assert.strictEqual(h.commandsTo("trv-1").at(-1).value, 18.5);
+
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 14.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
+
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 1 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 18.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Heating to 20°C — mild outside (16°C)");
+    plugin.stop();
+  });
+
+  test("an open window on a cooling AC reads as free cooling", () => {
+    const h = harness(BASE, [
+      weather(20),
+      forecast(24),
+      onectaAc(),
+      room(26.5, "room-1", "Living room"),
+      contact(true, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    assert.match(h.status().room_rows[0].detail, /window open, cooling off \(free cooling\)/);
+    assert.match(h.status().details, /window open, cooling off/);
+    plugin.stop();
+  });
+
+  test("testConfig reports the weather-planned correction", async () => {
+    const h = harness(BASE, [
+      weather(16),
+      forecast(20),
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(BASE, h.api);
+    const result = await h.action("testConfig");
+    assert.strictEqual(result.ok, true);
+    assert.match(result.message, /correction 1\.5°C, TRV target 18\.5°C/);
     plugin.stop();
   });
 });

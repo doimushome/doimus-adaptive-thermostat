@@ -3,13 +3,17 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-// doimus-adaptive-thermostat — a small local processor for the TRVs and air
+// doimus-adaptive-thermostat — a local climate processor for the TRVs and air
 // conditioners you already have. It finds each unit's room from the hub's
-// device graph, corrects the setpoint from that room's sensors and pauses on
-// open contacts. Clean-room reimplementation of the idea, not of any upstream
-// source. No hardware, no cloud, no polling.
+// device graph, corrects the setpoint from that room's sensors, plans with the
+// hub's weather and daily forecast (mild-weather heating drop, pre-cooling,
+// mild forecast cooling) and pauses on open contacts or when nobody is home.
+// Clean-room reimplementation of the idea, not of any upstream source. No
+// hardware, no cloud, no polling.
 
 const STATUS_ID = "doimus-adaptive-thermostat";
+const WEATHER_ID = "weather-core";
+const FORECAST_ID = "weather-core-forecast-1";
 const TARGET_KEY = "target_temp";
 const POWER_KEY = "heating_state";
 const AC_TYPE = "air_conditioner";
@@ -25,11 +29,15 @@ const STATUS_UI = {
         { type: "value", key: "status_text", label: "Status" },
         { type: "value", key: "target_temp", label: "Room target", format: "celsius" },
         { type: "value", key: "temperature", label: "Average room", format: "celsius" },
+        { type: "value", key: "outdoor_temp", label: "Outside", format: "celsius" },
+        { type: "value", key: "forecast_high", label: "Forecast high", format: "celsius" },
         { type: "table", key: "room_rows", label: "Room by room" },
       ],
     },
   ],
 };
+
+const clockFormatters = new Map();
 
 let state = null;
 
@@ -86,14 +94,31 @@ function clamp(n, lo, hi) {
   return Math.min(hi, Math.max(lo, n));
 }
 
+function parseClock(text) {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(String(text || "").trim());
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) return null;
+  return hour * 60 + minute;
+}
+
 function readConfig(raw) {
   const cfg = raw && typeof raw === "object" ? raw : {};
   const lo = num(cfg.min_correction_c, -3);
   const hi = num(cfg.max_correction_c, 3);
   const step = num(cfg.setpoint_step_c, 0.5);
+  const defaultTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   return {
     target: clamp(num(cfg.target_temperature_c, 21), 5, 35),
     coolingTarget: temperature(cfg.cooling_target_c),
+    precoolTarget: clamp(num(cfg.precool_target_c, 23), 5, 35),
+    mildOutside: clamp(num(cfg.mild_outside_c, 15), 0, 35),
+    mildDrop: clamp(num(cfg.mild_drop_c, 2), 0, 8),
+    hotForecast: clamp(num(cfg.hot_forecast_c, 28), 15, 50),
+    precoolStart: parseClock(cfg.precool_start || "14:00"),
+    precoolEnd: parseClock(cfg.precool_end || "17:00"),
+    timezone: String(cfg.timezone || "").trim() || defaultTz,
     minCorrection: Math.min(lo, hi),
     maxCorrection: Math.max(lo, hi),
     step: step > 0 ? step : 0.5,
@@ -105,6 +130,37 @@ function readConfig(raw) {
     awayTarget: clamp(num(cfg.away_temperature_c, 16), 5, 35),
     awayCoolingTarget: clamp(num(cfg.away_cooling_target_c, 28), 5, 35),
   };
+}
+
+function localMinutes(now, timezone) {
+  try {
+    let formatter = clockFormatters.get(timezone);
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat("en-GB", {
+        timeZone: timezone,
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+      clockFormatters.set(timezone, formatter);
+    }
+    const parts = formatter.formatToParts(new Date(now));
+    const hour = Number(parts.find((part) => part.type === "hour").value) % 24;
+    const minute = Number(parts.find((part) => part.type === "minute").value);
+    return hour * 60 + minute;
+  } catch {
+    const date = new Date(now);
+    return date.getHours() * 60 + date.getMinutes();
+  }
+}
+
+function inPrecoolWindow(now, cfg) {
+  if (cfg.precoolStart === null || cfg.precoolEnd === null) return false;
+  const minutes = localMinutes(now, cfg.timezone);
+  if (cfg.precoolStart <= cfg.precoolEnd) {
+    return minutes >= cfg.precoolStart && minutes < cfg.precoolEnd;
+  }
+  return minutes >= cfg.precoolStart || minutes < cfg.precoolEnd;
 }
 
 // ── Mirror and room inference ────────────────────────────────────────────────
@@ -310,6 +366,54 @@ function buildGroups(current) {
 
 // ── Algorithm ────────────────────────────────────────────────────────────────
 
+function weatherInfo(current) {
+  const weather = current.mirror.get(WEATHER_ID);
+  const forecast = current.mirror.get(FORECAST_ID);
+  return {
+    outdoor: weather ? temperature(weather.values.temperature) : null,
+    forecastHigh: forecast ? temperature(forecast.values.temperature_max) : null,
+    forecastLow: forecast ? temperature(forecast.values.temperature_min) : null,
+  };
+}
+
+// The comfort target is the configured one, adjusted by the hub's weather:
+// a mild outside drops heating, a hot forecast pre-cools (and holds the
+// normal cooling target otherwise), a milder forecast lifts cooling by 1 °C.
+function baseTargetFor(current, cooling, weather, awayEco) {
+  const cfg = current.cfg;
+  if (awayEco) {
+    return { target: cooling ? cfg.awayCoolingTarget : cfg.awayTarget, reason: "" };
+  }
+  if (cooling) {
+    const comfortCool = cfg.coolingTarget !== null ? cfg.coolingTarget : cfg.target;
+    const high = weather.forecastHigh;
+    if (high !== null && high >= cfg.hotForecast) {
+      if (inPrecoolWindow(Number(current.now()), cfg)) {
+        return { target: cfg.precoolTarget, reason: `pre-cooling before a ${formatTemp(high)}°C peak` };
+      }
+      return { target: comfortCool, reason: `hot day ahead (max ${formatTemp(high)}°C)` };
+    }
+    if (high !== null) {
+      return { target: comfortCool + 1, reason: `mild forecast (max ${formatTemp(high)}°C)` };
+    }
+    return { target: comfortCool, reason: "" };
+  }
+  const comfortHeat = cfg.target;
+  if (weather.outdoor !== null && weather.outdoor >= cfg.mildOutside && cfg.mildDrop > 0) {
+    return {
+      target: comfortHeat - cfg.mildDrop,
+      reason: `mild outside (${formatTemp(weather.outdoor)}°C)`,
+    };
+  }
+  if (weather.outdoor !== null) {
+    return {
+      target: comfortHeat,
+      reason: `heating target (${formatTemp(weather.outdoor)}°C outside)`,
+    };
+  }
+  return { target: comfortHeat, reason: "" };
+}
+
 // The room sensor is the source of truth. If it is warmer than the TRV thinks,
 // the TRV's setpoint must come down by the same amount: the valve switches off
 // earlier in its own frame of reference, but the room lands on the target.
@@ -351,12 +455,19 @@ function summaryFor(current) {
     heatingGroups: 0,
     away: false,
     awayEco: false,
+    weather: null,
+    plannedTarget: null,
+    planReason: "",
+    plannedTargets: [],
+    planReasons: [],
   };
   const away = peopleHomeCount(current) === 0;
   const awayEco = away && current.enabled && current.cfg.awayMode === "eco";
   const enabled = current.enabled && !(away && !awayEco);
+  const weather = weatherInfo(current);
   summary.away = away;
   summary.awayEco = awayEco;
+  summary.weather = weather;
 
   for (const group of current.groups) {
     const device = current.mirror.get(group.id);
@@ -380,16 +491,17 @@ function summaryFor(current) {
       (ac.cooling || (group.acForcedOff && group.acRestore && group.acRestore.mode === 2)));
     if (isAc && cooling) summary.coolingGroups++;
     else summary.heatingGroups++;
-    const baseTarget = awayEco
-      ? (cooling ? current.cfg.awayCoolingTarget : current.cfg.awayTarget)
-      : cooling && current.cfg.coolingTarget !== null
-        ? current.cfg.coolingTarget
-        : current.cfg.target;
+    const base = baseTargetFor(current, cooling, weather, awayEco);
+    const baseTarget = base.target;
     const computed = available
       ? (isAc
         ? compute(current, device, deviceTemp, roomTemp, baseTarget, AC_MIN_TEMP, AC_MAX_TEMP)
         : compute(current, device, deviceTemp, roomTemp, baseTarget))
       : null;
+    if (!awayEco && current.enabled && Number.isFinite(baseTarget)) {
+      summary.plannedTargets.push(baseTarget);
+      summary.planReasons.push(base.reason || "");
+    }
     const word = isAc && ac && ac.cooling ? "cooling" : "heating";
     const wasOpen = group.windowOpen;
     if (windowOpen !== wasOpen) {
@@ -506,8 +618,11 @@ function summaryFor(current) {
       : cooling ? "Cool" : "Heat";
     let detail = `${group.room} · ${deviceName}: room ${formatTemp(roomTemp)}°C`;
     if (!available) detail += ` — waiting (${group.note || "no temperature reading"})`;
-    else if (windowOpen) detail += ` — window open, ${word} off`;
-    else if (!current.enabled) detail += " — paused from the app";
+    else if (windowOpen) {
+      const freeCooling = cooling && weather.outdoor !== null && roomTemp !== null &&
+        weather.outdoor < roomTemp;
+      detail += ` — window open, ${word} off${freeCooling ? " (free cooling)" : ""}`;
+    } else if (!current.enabled) detail += " — paused from the app";
     else if (away && !awayEco) detail += " — away, nobody home";
     else if (powerOverride) detail += " — power changed by hand, left alone";
     else if (overridden) detail += " — setpoint changed by hand, left alone";
@@ -519,6 +634,7 @@ function summaryFor(current) {
       if (Math.abs(computed.correction) > 0.01) {
         detail += ` (sensor offset ${formatTemp(computed.correction)}°C from the room target)`;
       }
+      if (base.reason) detail += ` — ${base.reason}`;
       if (awayEco) detail += " — eco, nobody home";
     }
     summary.details.push(detail);
@@ -544,6 +660,13 @@ function summaryFor(current) {
     summary.details.push(
       `${current.unsupportedAc} air conditioner${current.unsupportedAc === 1 ? "" : "s"} without a power control — left alone`,
     );
+  }
+  if (summary.plannedTargets.length) {
+    const first = summary.plannedTargets[0];
+    if (summary.plannedTargets.every((value) => Math.abs(value - first) <= 0.01)) {
+      summary.plannedTarget = first;
+      summary.planReason = summary.planReasons.find(Boolean) || "";
+    }
   }
   summary.allPaused = current.groups.length > 0 &&
     current.groups.every((group) => group.info.paused);
@@ -574,6 +697,10 @@ function summaryTarget(current, summary) {
   return current.cfg.target;
 }
 
+function plannedTargetFor(current, summary) {
+  return summary.plannedTarget !== null ? summary.plannedTarget : summaryTarget(current, summary);
+}
+
 function subtitleFor(current, summary) {
   if (!current.enabled) {
     return `Paused — ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
@@ -598,7 +725,7 @@ function subtitleFor(current, summary) {
   if (summary.waiting === current.groups.length) return "Waiting for room sensors";
 
   const controlled = current.groups.length - summary.waiting;
-  const target = formatTemp(summaryTarget(current, summary));
+  const target = formatTemp(plannedTargetFor(current, summary));
   const scope = summary.waiting
     ? `Correcting ${controlled} of ${current.groups.length} rooms to ${target}°C`
     : `Correcting ${current.groups.length} room${current.groups.length === 1 ? "" : "s"} to ${target}°C`;
@@ -610,11 +737,12 @@ function subtitleFor(current, summary) {
     return `${scope} — ${summary.openWindows.length} window open, ${word} off${unassignedNote}`;
   }
   if (summary.overridden) return `${scope} — ${summary.overridden} target set by hand${unassignedNote}`;
-  return `${scope}${unassignedNote}`;
+  const reasonNote = summary.planReason ? ` — ${summary.planReason}` : "";
+  return `${scope}${reasonNote}${unassignedNote}`;
 }
 
 function statusText(current, summary) {
-  const target = formatTemp(summaryTarget(current, summary));
+  const target = formatTemp(plannedTargetFor(current, summary));
   const action = actionWord(summary);
   const word = action.charAt(0).toUpperCase() + action.slice(1);
   if (!current.enabled) {
@@ -632,7 +760,8 @@ function statusText(current, summary) {
     return `${word} off — ${summary.openWindows.length} window open`;
   }
   if (summary.allPaused) return `${word} off — changed by hand`;
-  return `${word} to ${target}°C`;
+  const reasonNote = summary.planReason ? ` — ${summary.planReason}` : "";
+  return `${word} to ${target}°C${reasonNote}`;
 }
 
 function statusDevice(statePatch, subtitle) {
@@ -649,6 +778,15 @@ function statusDevice(statePatch, subtitle) {
 function publish(current) {
   if (!current || current.stopped) return;
   const summary = summaryFor(current);
+  const weather = summary.weather || weatherInfo(current);
+  const details = summary.details.slice();
+  if (weather.outdoor !== null || weather.forecastHigh !== null) {
+    const bits = [];
+    if (weather.outdoor !== null) bits.push(`${formatTemp(weather.outdoor)}°C now`);
+    if (weather.forecastHigh !== null) bits.push(`high ${formatTemp(weather.forecastHigh)}°C`);
+    if (weather.forecastLow !== null) bits.push(`low ${formatTemp(weather.forecastLow)}°C`);
+    details.unshift(`Weather: ${bits.join(", ")}.`);
+  }
   const patch = {
     on: current.enabled,
     status_text: statusText(current, summary),
@@ -657,7 +795,7 @@ function publish(current) {
       : summary.allPaused ? "paused" : actionWord(summary),
     target_temp: summaryTarget(current, summary),
     rooms: summary.rooms.join(", ") || "—",
-    details: summary.details.join("\n") || "No rooms detected yet",
+    details: details.join("\n") || "No rooms detected yet",
     room_rows: summary.roomRows,
     unassigned: current.unassigned,
   };
@@ -667,6 +805,8 @@ function publish(current) {
   patch.temperature = roomTemp === null ? "" : roomTemp;
   patch.valve_setpoint = setpoint === null ? "" : setpoint;
   patch.correction = correction === null ? "" : correction;
+  patch.outdoor_temp = weather.outdoor === null ? "" : Math.round(weather.outdoor * 10) / 10;
+  patch.forecast_high = weather.forecastHigh === null ? "" : Math.round(weather.forecastHigh * 10) / 10;
 
   current.api.updateDeviceState(STATUS_ID, patch);
 
@@ -685,7 +825,8 @@ function handleEvent(current, event) {
   const before = current.mirror.get(id);
   const tracked = current.groups.some((group) => group.id === id ||
     group.sensorIds.includes(id) || group.windowIds.includes(id)) ||
-    Boolean(before && before.capabilities.includes("people_home"));
+    Boolean(before && before.capabilities.includes("people_home")) ||
+    id === WEATHER_ID || id === FORECAST_ID;
   if (!tracked) return;
   const group = current.groups.find((entry) => entry.id === id);
   const powerKey = group ? group.powerKey : POWER_KEY;
@@ -757,6 +898,8 @@ function start(config, api) {
     details: "No rooms detected yet",
     room_rows: [],
     unassigned: 0,
+    outdoor_temp: "",
+    forecast_high: "",
   }, state.subtitle));
 
   state.disposers.push(

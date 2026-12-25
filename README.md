@@ -1,13 +1,14 @@
 # doimus-adaptive-thermostat
 
 A small, local Doimus **processor** for the TRVs and air conditioners you
-already have. No hardware, account or cloud of its own: it reads your devices,
-writes setpoints back and publishes one virtual device.
+already have, for summer and winter. No hardware, account or cloud of its own:
+it reads your devices and the hub's weather, writes setpoints back and
+publishes one virtual device. It replaces the retired **Climate Planner**.
 
 Referred to [Better Thermostat](https://github.com/KartoffelToby/better_thermostat)
 (AGPL-3.0) as a starting reference; this is an independent clean-room
-reimplementation for Doimus, extended with air-conditioner comfort support.
-No upstream code included.
+reimplementation for Doimus, extended with air-conditioner comfort and weather
+planning. No upstream code included.
 
 ## What it does
 
@@ -23,30 +24,35 @@ No upstream code included.
   the room. The average difference between the room sensors and the unit is
   applied to the setpoint, clamped and rounded. Room 21.5 °C, unit 20 °C, target
   22 °C → unit target 20.5 °C.
+- **Winter: mild-weather heating.** When the outside temperature is at least
+  **Mild weather above** (15 °C), the heating target drops by **Mild-weather
+  heating drop** (2 °C). Cold weather keeps the normal target.
+- **Summer: forecast cooling.** On a day whose forecast high reaches **Hot
+  forecast** (28 °C), a cooling air conditioner aims at **Pre-cooling target**
+  (23 °C) during the pre-cooling window (14:00–17:00 local) and at the normal
+  cooling target otherwise. A milder forecast day lifts the cooling target by
+  1 °C. Without **Cooling target** set, cooling uses the **Room target**.
 - **Mode-aware air conditioners.** An AC in cooling mode uses **Cooling target**
   when set (otherwise **Room target**); heating uses **Room target**. Fan-only,
   dry and range/auto modes leave the setpoint alone. The mode is read from the
   unit's own `heating_mode`/`mode` state.
-- **Open-window pause.** Any contact in the room reading open turns the unit off:
-  `heating_state: 0` for a TRV, or the AC's power key (`on: false`,
-  `heating_mode: 0`, …). The setpoint is left alone, so the activity history
-  never reads `5 °C → 20.5 °C`; the hub logs the transition as turned off /
-  turned on. The master switch does the same. Closing the contact restores
-  heating and the corrected target — an AC is restored only if it was on before
-  it was switched off.
-- **Away.** Turning the master switch off sends every TRV to Frost/Off and every
-  AC to off, and keeps the room target untouched, so switching it back on
-  resumes the same target. Turn on **Away when nobody is home** and the
-  processor follows the hub's `people-at-home` aggregate automatically: when
+- **Open-window pause (free cooling).** Any contact in the room reading open
+  turns the unit off: `heating_state: 0` for a TRV, or the AC's power key
+  (`on: false`, `heating_mode: 0`, …). The setpoint is left alone, so the
+  activity history never reads `5 °C → 20.5 °C`; the hub logs the transition as
+  turned off / turned on. Closing the contact restores heating and the corrected
+  target — an AC is restored only if it was on before it was switched off.
+- **Away with presence.** Turning the master switch off sends every TRV to
+  Frost/Off and every AC to off, and keeps the room target untouched, so
+  switching it back on resumes the same target. Turn on **Away when nobody is
+  home** and the processor follows the hub's `people-at-home` aggregate: when
   `people_home` reaches 0 it switches to Away, and when someone returns it
-  resumes. **Away mode** picks what Away does: **Eco** (the default) holds the
-  Away targets — 16 °C for heating, 28 °C for cooling ACs — instead of turning
-  off, while **Off** sends every unit to Frost/Off and keeps the Room target.
-  Away is ignored while no presence sensor feeds the aggregate, so a home
-  without presence sensors never gets stuck in Away. You can also automate the
-  master switch with presence rules on `people-at-home`: `people_home` becomes
-  `0` sets `on: false` on **Adaptive Thermostat**, becomes `1` sets `on: true`.
-  The card's Status row explains the current state in plain words.
+  resumes straight to the weather-aware comfort target. **Away mode** picks what
+  Away does: **Eco** (the default) holds the Away targets — 16 °C for heating,
+  28 °C for cooling ACs — instead of turning off, while **Off** sends every unit
+  to Frost/Off and keeps the Room target. Weather planning is skipped while
+  Away. Away is ignored while no presence sensor feeds the aggregate, so a home
+  without presence sensors never gets stuck in Away.
 - **Manual override.** A hand change on a TRV or AC leaves that room alone for
   the override period. Echoes of our own commands do not count. The safety off
   (an open contact, Away, or the master switch) still wins over a hand power
@@ -55,20 +61,24 @@ No upstream code included.
   declaring them. The card separates the **room target** you asked for from the
   **setpoint** sent to each unit; they differ when a sensor offset is applied.
 - One virtual thermostat: a master on/off switch, a plain-language Status row
-  (`Away — valves off, 21°C target kept`), a subtitle (`Correcting 3 rooms to
-  21°C`) and a published `room_rows` array. The app
-  renders it as four aligned columns — room, current temperature, setpoint and
-  state (`Heat`, `Off`, `Manual`, `Wait`) — and reveals the valve name, its own
-  reading, the offset and the plain-language reason when a row is tapped.
+  (`Away — valves off, 21°C target kept`), Outside and Forecast high rows, a
+  subtitle (`Correcting 3 rooms to 21°C`) and a published `room_rows` array. The
+  app renders it as four aligned columns — room, current temperature, setpoint
+  and state (`Heat`, `Cool`, `Off`, `Eco`, `Manual`, `Wait`) — and reveals the
+  valve name, its own reading, the offset, the plan reason and the
+  plain-language explanation when a row is tapped.
 
 ## Setup
 
 1. Install the plugin with `devices:read`, `devices:write` and
    `devices:virtual`. It starts on its own; there is no required config.
-2. Assign a **room in the app** to each TRV or air conditioner and to the
+2. Enable the hub's **Weather** service (API key + coordinates) for
+   mild-weather and forecast planning. Without it the standard targets are used;
+   outside/forecast rows stay blank.
+3. Assign a **room in the app** to each TRV or air conditioner and to the
    temperature sensor (and contact, if any) that belongs with it. A unit
    without a room is left alone and counted as "thermostats without a room".
-3. Set the **Room target** if you want something other than 21 °C, and
+4. Set the **Room target** if you want something other than 21 °C, and
    optionally a **Cooling target** for air conditioners. Save; the app checks
    the rooms it found and reports what it found.
 
@@ -78,8 +88,9 @@ is waiting.
 ### Fine-tuning
 
 Everything except the room target and the optional cooling target is under
-Advanced: correction limits, rounding step, check interval, override period and
-echo tolerance.
+Advanced: correction limits, rounding step, check interval, override period,
+echo tolerance, mild-weather threshold and drop, pre-cooling target/threshold/
+window, and the pre-cooling timezone.
 If a room is paired with the wrong sensor, fix its room assignment in the app.
 
 ## Limits
@@ -96,12 +107,14 @@ If a room is paired with the wrong sensor, fix its room assignment in the app.
 - Air conditioners in fan-only, dry or auto-range modes (a unit reporting both
   `target_temp_low` and `target_temp_high`) are left with their setpoint
   untouched.
+- The hub's forecast is daily, not hourly, so pre-cooling follows the configured
+  window on a hot-forecast day rather than an hourly temperature curve.
+- There is pre-arrival conditioning only on arrival: the comfort target resumes
+  the moment someone is home again.
 - Adding a new thermostat, sensor, air conditioner or contact needs a plugin
   restart (or a config save) to refresh the device snapshot; live events then
   keep the known rooms current.
-- No TPI, PID or MPC: the correction is a fixed, clamped offset. No weather
-  compensation or schedule; AC cooling is handled by the separate Cooling
-  target rather than a seasonal mode.
+- No TPI, PID or MPC: the correction is a fixed, clamped offset. No schedules.
 - Pausing uses the TRV's own Frost/Off mode or the AC's power key; it does not
   use a proprietary "window open" mode if a unit has one.
 - Manual overrides live in memory: a restart resumes from the device mirror.

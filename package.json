@@ -1,7 +1,7 @@
 {
   "name": "doimus-adaptive-thermostat",
-  "version": "0.1.1",
-  "description": "Local virtual climate coordinator that corrects TRVs and air conditioners from room sensors and pauses on open windows",
+  "version": "0.2.0",
+  "description": "Local virtual climate coordinator that corrects TRVs and air conditioners from room sensors, plans with the weather and pauses on open windows or when nobody is home",
   "license": "MIT",
   "main": "index.js",
   "doimus": {
