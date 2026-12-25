@@ -220,7 +220,7 @@ function acInfo(entry, powerKey) {
     cooling = Number(values[POWER_KEY]) === 2;
   }
   const isOn = powerIsOn(powerKey, values[powerKey]);
-  return { powerKey, cooling, skipSetpoint, modeLabel, isOn, modeNum: heatingMode };
+  return { cooling, skipSetpoint, modeLabel, isOn, modeNum: heatingMode };
 }
 
 function isRoomSensor(entry) {
@@ -481,8 +481,6 @@ function summaryFor(current) {
       canCorrect,
       isAc,
       cooling,
-      skipSetpoint,
-      modeLabel: ac ? ac.modeLabel : "",
     };
     summary.rooms.push(group.room);
     if (available) {
@@ -558,10 +556,6 @@ function actionWord(summary) {
   return "heating";
 }
 
-function capitalized(word) {
-  return word.charAt(0).toUpperCase() + word.slice(1);
-}
-
 function offNoun(current) {
   return current.groups.some((group) => group.kind === "ac") ? "climate" : "valves";
 }
@@ -621,7 +615,8 @@ function subtitleFor(current, summary) {
 
 function statusText(current, summary) {
   const target = formatTemp(summaryTarget(current, summary));
-  const word = capitalized(actionWord(summary));
+  const action = actionWord(summary);
+  const word = action.charAt(0).toUpperCase() + action.slice(1);
   if (!current.enabled) {
     return `Away — ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
   }
@@ -638,6 +633,17 @@ function statusText(current, summary) {
   }
   if (summary.allPaused) return `${word} off — changed by hand`;
   return `${word} to ${target}°C`;
+}
+
+function statusDevice(statePatch, subtitle) {
+  return {
+    id: STATUS_ID,
+    name: "Adaptive Thermostat",
+    type: "thermostat",
+    capabilities: ["on"],
+    state: statePatch,
+    metadata: { virtual: true, kind: "intelligence", icon: "thermostat", subtitle, ui: STATUS_UI },
+  };
 }
 
 function publish(current) {
@@ -668,20 +674,7 @@ function publish(current) {
   if (subtitle === current.subtitle) return;
   current.subtitle = subtitle;
   // metadata.subtitle is metadata, not state: upsert only when it changes.
-  current.api.registerDevice({
-    id: STATUS_ID,
-    name: "Adaptive Thermostat",
-    type: "thermostat",
-    capabilities: ["on"],
-    state: patch,
-    metadata: {
-      virtual: true,
-      kind: "intelligence",
-      icon: "thermostat",
-      subtitle,
-      ui: STATUS_UI,
-    },
-  });
+  current.api.registerDevice(statusDevice(patch, subtitle));
 }
 
 // ── Event handling ───────────────────────────────────────────────────────────
@@ -754,24 +747,17 @@ function start(config, api) {
     now: () => Date.now(), // test seam
   };
 
-  api.registerDevice({
-    id: STATUS_ID,
-    name: "Adaptive Thermostat",
-    type: "thermostat",
-    capabilities: ["on"],
-    state: {
-      on: state.enabled,
-      status_text: "Waiting for thermostats",
-      state: "paused",
-      target_temp: cfg.target,
-      rooms: "—",
-      valve_setpoint: "",
-      details: "No rooms detected yet",
-      room_rows: [],
-      unassigned: 0,
-    },
-    metadata: { virtual: true, kind: "intelligence", icon: "thermostat", subtitle: state.subtitle, ui: STATUS_UI },
-  });
+  api.registerDevice(statusDevice({
+    on: state.enabled,
+    status_text: "Waiting for thermostats",
+    state: "paused",
+    target_temp: cfg.target,
+    rooms: "—",
+    valve_setpoint: "",
+    details: "No rooms detected yet",
+    room_rows: [],
+    unassigned: 0,
+  }, state.subtitle));
 
   state.disposers.push(
     api.onCommand((id, key, value) => {
