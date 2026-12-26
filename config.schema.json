@@ -156,6 +156,12 @@
         "placeholder": "Europe/Rome",
         "advanced": true,
         "description": "IANA timezone used for the pre-cooling window. Empty uses the hub's timezone."
+      },
+      "notify": {
+        "type": "boolean",
+        "title": "Send notifications",
+        "default": true,
+        "description": "Send a push notification when an open window turns a thermostat off and on again when it closes."
       }
     }
   }

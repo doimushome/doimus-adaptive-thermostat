@@ -70,8 +70,8 @@ planning. No upstream code included.
 
 ## Setup
 
-1. Install the plugin with `devices:read`, `devices:write` and
-   `devices:virtual`. It starts on its own; there is no required config.
+1. Install the plugin with `devices:read`, `devices:write`, `devices:virtual`
+   and `notifications`. It starts on its own; there is no required config.
 2. Enable the hub's **Weather** service (API key + coordinates) for
    mild-weather and forecast planning. Without it the standard targets are used;
    outside/forecast rows stay blank.
@@ -90,7 +90,8 @@ is waiting.
 Everything except the room target and the optional cooling target is under
 Advanced: correction limits, rounding step, check interval, override period,
 echo tolerance, mild-weather threshold and drop, pre-cooling target/threshold/
-window, and the pre-cooling timezone.
+window, the pre-cooling timezone, and **Send notifications** (on by default —
+push when an open window turns a thermostat off and when it closes again).
 If a room is paired with the wrong sensor, fix its room assignment in the app.
 
 ## Limits

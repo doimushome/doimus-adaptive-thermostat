@@ -47,6 +47,12 @@ function log(level, message) {
   }
 }
 
+function notify(current, body) {
+  if (!current || !current.cfg.notify) return;
+  if (typeof current.api.notify !== "function") return;
+  current.api.notify("Adaptive Thermostat", body, { deviceId: STATUS_ID });
+}
+
 function stateFile() {
   const dir = process.env.DOIMUS_DATA || path.join(process.env.HOME || ".", ".doimus");
   return path.join(dir, "doimus-adaptive-thermostat.json");
@@ -129,6 +135,7 @@ function readConfig(raw) {
     awayMode: cfg.away_mode === "off" ? "off" : "eco",
     awayTarget: clamp(num(cfg.away_temperature_c, 16), 5, 35),
     awayCoolingTarget: clamp(num(cfg.away_cooling_target_c, 28), 5, 35),
+    notify: cfg.notify !== false,
   };
 }
 
@@ -507,6 +514,9 @@ function summaryFor(current) {
       log("info", `${group.room}: ${windowOpen
         ? `window open — ${word} off`
         : `window closed — ${word} back on at ${formatTemp(computed ? computed.target : baseTarget)}°C`}`);
+      notify(current, windowOpen
+        ? `${group.room}: window open — ${word} off`
+        : `${group.room}: window closed — ${word} back on`);
     }
 
     let powerNow = null;
