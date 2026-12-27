@@ -499,21 +499,17 @@ function summaryFor(current) {
     else summary.heatingGroups++;
     const base = baseTargetFor(current, cooling, weather, awayEco);
     const baseTarget = base.target;
-    let computed = available
-      ? (isAc
-        ? compute(current, device, deviceTemp, roomTemp, baseTarget, AC_MIN_TEMP, AC_MAX_TEMP)
-        : compute(current, device, deviceTemp, roomTemp, baseTarget))
-      : null;
-    if (computed && awayEco) {
-      // Away eco only saves energy: the sensor correction may lower the heating
-      // setpoint or raise the cooling one, never cross the Away target.
-      const capped = cooling
-        ? Math.max(computed.target, baseTarget)
-        : Math.min(computed.target, baseTarget);
-      if (capped !== computed.target) {
-        computed = { correction: Math.round((baseTarget - capped) * 100) / 100, target: capped };
-      }
+    let minDefault = isAc ? AC_MIN_TEMP : 5;
+    let maxDefault = isAc ? AC_MAX_TEMP : 35;
+    // Away eco only saves energy: the sensor correction may lower the heating
+    // setpoint or raise the cooling one, never cross the Away target.
+    if (awayEco) {
+      if (cooling) minDefault = baseTarget;
+      else maxDefault = baseTarget;
     }
+    const computed = available
+      ? compute(current, device, deviceTemp, roomTemp, baseTarget, minDefault, maxDefault)
+      : null;
     if (enabled && !awayEco) {
       summary.plannedTargets.push(baseTarget);
       if (!firstReason && base.reason) firstReason = base.reason;
