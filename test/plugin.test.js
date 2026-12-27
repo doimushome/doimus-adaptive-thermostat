@@ -1087,6 +1087,27 @@ describe("away with presence", () => {
     plugin.stop();
   });
 
+  test("eco mode never sets a TRV above the Away heating target", () => {
+    const cfg = { ...BASE, follow_presence: true };
+    const h = harness(cfg, [
+      trv({ temperature: 22 }, "Living room"),
+      room(20.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(1),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 16 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].set, "16");
+    assert.strictEqual(h.status().room_rows[0].offset, "0");
+    assert.match(h.status().room_rows[0].detail, /set to 16°C — eco, nobody home/);
+    plugin.stop();
+  });
+
   test("eco mode uses the Away cooling target for a cooling AC", () => {
     const cfg = { ...BASE, follow_presence: true, away_cooling_target_c: 30 };
     const h = harness(cfg, [
@@ -1100,7 +1121,7 @@ describe("away with presence", () => {
     h.clearCommands();
     h.emit(event("people-at-home", { people_home: 0 }));
     assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
-      { id: "onecta-ac", key: "target_temp", value: 28.5 },
+      { id: "onecta-ac", key: "target_temp", value: 30 },
     ]);
     assert.strictEqual(h.status().state, "cooling");
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 30°C");

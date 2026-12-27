@@ -50,9 +50,11 @@ planning. No upstream code included.
   resumes straight to the weather-aware comfort target. **Away mode** picks what
   Away does: **Eco** (the default) holds the Away targets — 16 °C for heating,
   28 °C for cooling ACs — instead of turning off, while **Off** sends every unit
-  to Frost/Off and keeps the Room target. Weather planning is skipped while
-  Away. Away is ignored while no presence sensor feeds the aggregate, so a home
-  without presence sensors never gets stuck in Away.
+  to Frost/Off and keeps the Room target. In Eco the sensor correction may only
+  move a setpoint toward energy saving: a TRV never goes above the Away heating
+  target and a cooling AC never goes below the Away cooling target. Weather
+  planning is skipped while Away. Away is ignored while no presence sensor feeds
+  the aggregate, so a home without presence sensors never gets stuck in Away.
 - **Manual override.** A hand change on a TRV or AC leaves that room alone for
   the override period. Echoes of our own commands do not count. The safety off
   (an open contact, Away, or the master switch) still wins over a hand power
