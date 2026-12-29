@@ -157,6 +157,15 @@
         "advanced": true,
         "description": "IANA timezone used for the pre-cooling window. Empty uses the hub's timezone."
       },
+      "prewarm_minutes": {
+        "type": "integer",
+        "title": "Pre-warm duration (minutes)",
+        "default": 60,
+        "minimum": 5,
+        "maximum": 240,
+        "advanced": true,
+        "description": "How long the Pre-warm now action holds the comfort target before returning to Away."
+      },
       "notify": {
         "type": "boolean",
         "title": "Send notifications",

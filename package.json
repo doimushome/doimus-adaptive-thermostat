@@ -1,6 +1,6 @@
 {
   "name": "doimus-adaptive-thermostat",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Local virtual climate coordinator that corrects TRVs and air conditioners from room sensors, plans with the weather and pauses on open windows or when nobody is home",
   "license": "MIT",
   "main": "index.js",
@@ -12,7 +12,14 @@
       "devices:virtual",
       "notifications"
     ],
-    "test_action": "testConfig"
+    "test_action": "testConfig",
+    "actions": [
+      {
+        "name": "adaptive.prewarm",
+        "label": "Pre-warm now",
+        "scope": "device"
+      }
+    ]
   },
   "scripts": {
     "test": "node --test test/*.test.js"

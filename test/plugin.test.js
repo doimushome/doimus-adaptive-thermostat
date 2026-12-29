@@ -289,6 +289,7 @@ describe("virtual coordinator", () => {
     assert.strictEqual(rows()[0].state, "Off");
     assert.strictEqual(rows()[0].set, "Off");
     assert.match(rows()[0].detail, /window open, heating off/);
+    assert.strictEqual(rows()[0].reason, "Window open, heating off");
     assert.deepStrictEqual(h.commandsTo("trv-1").map((c) => c.key), ["heating_state"]);
     assert.strictEqual(h.commandsTo("trv-1")[0].value, 0);
 
@@ -1067,15 +1068,16 @@ describe("away with presence", () => {
     h.clearCommands();
     h.emit(event("people-at-home", { people_home: 0 }));
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 14.5 },
+      { id: "trv-1", key: "target_temp", value: 15 },
     ]);
     assert.strictEqual(h.status().state, "heating");
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
     assert.strictEqual(h.subtitle(), "Eco — nobody home, holding 16°C");
     assert.strictEqual(h.status().target_temp, 16);
     assert.strictEqual(h.status().room_rows[0].state, "Eco");
-    assert.strictEqual(h.status().room_rows[0].set, "14.5");
-    assert.match(h.status().room_rows[0].detail, /set to 14\.5°C.*eco, nobody home/);
+    assert.strictEqual(h.status().room_rows[0].set, "15");
+    assert.match(h.status().room_rows[0].detail, /set to 15°C.*eco, nobody home/);
+    assert.strictEqual(h.status().room_rows[0].reason, "Eco, nobody home");
 
     h.clearCommands();
     h.emit(event("people-at-home", { people_home: 1 }));
@@ -1084,6 +1086,46 @@ describe("away with presence", () => {
     ]);
     assert.strictEqual(h.status().state, "heating");
     assert.strictEqual(h.status().room_rows[0].state, "Heat");
+    plugin.stop();
+  });
+
+  test("eco mode caps how far the sensor offset pulls a TRV below the Away target", () => {
+    const cfg = { ...BASE, follow_presence: true, away_temperature_c: 17 };
+    const h = harness(cfg, [
+      trv({ temperature: 14.4 }, "Bedroom"),
+      room(16.1, "room-1", "Bedroom"),
+      contact(false, "window-1", "Bedroom"),
+      peopleAtHome(1),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 16 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].set, "16");
+    assert.strictEqual(h.status().room_rows[0].offset, "1");
+    assert.match(h.status().room_rows[0].detail, /set to 16°C \(sensor offset 1°C from the room target\)/);
+    plugin.stop();
+  });
+
+  test("eco mode caps how far the sensor offset raises a cooling AC above the Away target", () => {
+    const cfg = { ...BASE, follow_presence: true, away_cooling_target_c: 28 };
+    const h = harness(cfg, [
+      onectaAc({ temperature: 31 }, "Living room"),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(1),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
+      { id: "onecta-ac", key: "target_temp", value: 29 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].set, "29");
     plugin.stop();
   });
 
@@ -1167,6 +1209,112 @@ describe("away with presence", () => {
   });
 });
 
+describe("pre-warm", () => {
+  const NOW = 1_000_000_000;
+
+  function prewarmHarness(config, people) {
+    return harness(config, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(people),
+      presenceFeeder(true),
+    ]);
+  }
+
+  function startAway(config = { ...BASE, follow_presence: true }) {
+    const h = prewarmHarness(config, 1);
+    plugin.start(config, h.api);
+    plugin.__setNow(() => NOW);
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    return h;
+  }
+
+  test("pre-warm holds the comfort target while away, then returns to Away eco", async () => {
+    const h = startAway();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 15 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
+
+    h.clearCommands();
+    const result = await h.action("adaptive.prewarm");
+    assert.strictEqual(result.ok, true);
+    assert.match(result.message, /Pre-warming/);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 20.5 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Pre-warming — nobody home, holding 22°C");
+    assert.strictEqual(h.subtitle(), "Pre-warming — nobody home, holding 22°C");
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
+    assert.strictEqual(h.status().room_rows[0].reason, "Pre-warming for home");
+    assert.match(h.status().room_rows[0].detail, /— pre-warming for home/);
+
+    const saved = JSON.parse(fs.readFileSync(path.join(dataDir, "doimus-adaptive-thermostat.json"), "utf8"));
+    assert.strictEqual(saved.prewarmUntil, NOW + 60 * 60 * 1000);
+
+    plugin.__setNow(() => NOW + 60 * 60 * 1000 + 1);
+    h.clearCommands();
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 15 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
+    plugin.stop();
+  });
+
+  test("pre-warm clears itself when someone comes home", async () => {
+    const h = startAway();
+    await h.action("adaptive.prewarm");
+    h.emit(event("people-at-home", { people_home: 1 }));
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 15 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
+    plugin.stop();
+  });
+
+  test("pre-warm re-enables heating while Away mode is off", async () => {
+    const h = startAway({ ...BASE, follow_presence: true, away_mode: "off" });
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+
+    h.clearCommands();
+    await h.action("adaptive.prewarm");
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 1 },
+    ]);
+    assert.match(h.status().status_text, /^Pre-warming/);
+    plugin.stop();
+  });
+
+  test("pre-warm explains when nobody is away", async () => {
+    const cfg = { ...BASE, follow_presence: true };
+    const h = prewarmHarness(cfg, 1);
+    plugin.start(cfg, h.api);
+    const result = await h.action("adaptive.prewarm");
+    assert.strictEqual(result.ok, false);
+    assert.match(result.message, /comfort target is already held/);
+    plugin.stop();
+  });
+
+  test("pre-warm refuses while the master switch is paused", async () => {
+    const cfg = { ...BASE, follow_presence: true };
+    const h = prewarmHarness(cfg, 0);
+    plugin.start(cfg, h.api);
+    h.command(STATUS_ID, "on", false);
+    const result = await h.action("adaptive.prewarm");
+    assert.strictEqual(result.ok, false);
+    assert.match(result.message, /paused/);
+    h.command(STATUS_ID, "on", true);
+    plugin.stop();
+  });
+});
+
 describe("weather planning", () => {
   test("mild outside lowers the heating target", () => {
     const h = harness(BASE, [
@@ -1191,6 +1339,7 @@ describe("weather planning", () => {
       status.room_rows[0].detail,
       /room 21\.5°C, valve reads 20°C → set to 18\.5°C \(sensor offset 1\.5°C from the room target\) — mild outside \(16°C\)/,
     );
+    assert.strictEqual(status.room_rows[0].reason, "Mild outside (16°C)");
     plugin.stop();
   });
 
@@ -1326,7 +1475,7 @@ describe("weather planning", () => {
     h.clearCommands();
     h.emit(event("people-at-home", { people_home: 0 }));
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 14.5 },
+      { id: "trv-1", key: "target_temp", value: 15 },
     ]);
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
 

@@ -19,6 +19,9 @@ const POWER_KEY = "heating_state";
 const AC_TYPE = "air_conditioner";
 const AC_MIN_TEMP = 16;
 const AC_MAX_TEMP = 32;
+// In Away eco the sensor offset may move a setpoint at most this far past the
+// Away target, so a poor offset cannot leave a room well below the target.
+const AWAY_ECO_OFFSET_LIMIT = 1;
 
 // Only `on` is writable: everything else on the status card is a readout.
 // metadata.ui rows of type "value" are read-only and need no capability.
@@ -58,24 +61,30 @@ function stateFile() {
   return path.join(dir, "doimus-adaptive-thermostat.json");
 }
 
-function readEnabled() {
+function readSaved() {
   try {
     const saved = JSON.parse(fs.readFileSync(stateFile(), "utf8"));
-    return typeof saved.enabled === "boolean" ? saved.enabled : true;
+    return {
+      enabled: typeof saved.enabled === "boolean" ? saved.enabled : true,
+      prewarmUntil: Number.isFinite(saved.prewarmUntil) ? saved.prewarmUntil : 0,
+    };
   } catch {
-    return true;
+    return { enabled: true, prewarmUntil: 0 };
   }
 }
 
-function writeEnabled(enabled) {
+function writeSaved(current) {
   const file = stateFile();
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ enabled }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({
+      enabled: current.enabled,
+      prewarmUntil: current.prewarmUntil,
+    }), { mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch (error) {
-    log("warn", `could not persist the master switch: ${error.message}`);
+    log("warn", `could not persist the plugin state: ${error.message}`);
   }
 }
 
@@ -135,6 +144,7 @@ function readConfig(raw) {
     awayMode: cfg.away_mode === "off" ? "off" : "eco",
     awayTarget: clamp(num(cfg.away_temperature_c, 16), 5, 35),
     awayCoolingTarget: clamp(num(cfg.away_cooling_target_c, 28), 5, 35),
+    prewarmMs: Math.max(1, num(cfg.prewarm_minutes, 60)) * 60000,
     notify: cfg.notify !== false,
   };
 }
@@ -462,16 +472,25 @@ function summaryFor(current) {
     heatingGroups: 0,
     away: false,
     awayEco: false,
+    prewarm: false,
     plannedTarget: null,
     planReason: "",
     plannedTargets: [],
   };
-  const away = peopleHomeCount(current) === 0;
+  const now = Number(current.now());
+  const peopleAway = peopleHomeCount(current) === 0;
+  const prewarm = peopleAway && current.prewarmUntil > now;
+  if (current.prewarmUntil && !prewarm) {
+    current.prewarmUntil = 0;
+    writeSaved(current);
+  }
+  const away = peopleAway && !prewarm;
   const awayEco = away && current.enabled && current.cfg.awayMode === "eco";
   const enabled = current.enabled && !(away && !awayEco);
   const weather = weatherInfo(current);
   summary.away = away;
   summary.awayEco = awayEco;
+  summary.prewarm = prewarm;
   summary.weather = weather;
   let firstReason = "";
 
@@ -490,7 +509,6 @@ function summaryFor(current) {
       const contact = current.mirror.get(id);
       return Boolean(contact && contact.values.contact === true);
     });
-    const now = Number(current.now());
     const overridden = group.overrideUntil > now;
     const powerOverride = group.powerOverrideUntil > now;
     const cooling = Boolean(isAc && ac &&
@@ -502,10 +520,16 @@ function summaryFor(current) {
     let minDefault = isAc ? AC_MIN_TEMP : 5;
     let maxDefault = isAc ? AC_MAX_TEMP : 35;
     // Away eco only saves energy: the sensor correction may lower the heating
-    // setpoint or raise the cooling one, never cross the Away target.
+    // setpoint or raise the cooling one, never cross the Away target and never
+    // move more than AWAY_ECO_OFFSET_LIMIT past it.
     if (awayEco) {
-      if (cooling) minDefault = baseTarget;
-      else maxDefault = baseTarget;
+      if (cooling) {
+        minDefault = baseTarget;
+        maxDefault = Math.min(maxDefault, baseTarget + AWAY_ECO_OFFSET_LIMIT);
+      } else {
+        maxDefault = baseTarget;
+        minDefault = Math.max(minDefault, baseTarget - AWAY_ECO_OFFSET_LIMIT);
+      }
     }
     const computed = available
       ? compute(current, device, deviceTemp, roomTemp, baseTarget, minDefault, maxDefault)
@@ -632,25 +656,31 @@ function summaryFor(current) {
       : awayEco ? "Eco"
       : cooling ? "Cool" : "Heat";
     let detail = `${group.room} · ${deviceName}: room ${formatTemp(roomTemp)}°C`;
-    if (!available) detail += ` — waiting (${group.note || "no temperature reading"})`;
+    let reason = "";
+    if (!available) reason = `waiting (${group.note || "no temperature reading"})`;
     else if (windowOpen) {
       const freeCooling = cooling && weather.outdoor !== null && roomTemp !== null &&
         weather.outdoor < roomTemp;
-      detail += ` — window open, ${word} off${freeCooling ? " (free cooling)" : ""}`;
-    } else if (!current.enabled) detail += " — paused from the app";
-    else if (away && !awayEco) detail += " — away, nobody home";
-    else if (powerOverride) detail += " — power changed by hand, left alone";
-    else if (overridden) detail += " — setpoint changed by hand, left alone";
+      reason = `window open, ${word} off${freeCooling ? " (free cooling)" : ""}`;
+    } else if (!current.enabled) reason = "paused from the app";
+    else if (away && !awayEco) reason = "away, nobody home";
+    else if (powerOverride) reason = "power changed by hand, left alone";
+    else if (overridden) reason = "setpoint changed by hand, left alone";
     else if (skipSetpoint) {
-      detail += ` — ${ac && ac.modeLabel ? ac.modeLabel + ", " : ""}setpoint not adjusted`;
+      reason = `${ac && ac.modeLabel ? ac.modeLabel + ", " : ""}setpoint not adjusted`;
+    }
+    if (reason) {
+      detail += ` — ${reason}`;
     } else {
       const readingWord = isAc ? "unit" : "valve";
       detail += `, ${readingWord} reads ${formatTemp(deviceTemp)}°C → set to ${formatTemp(computed.target)}°C`;
       if (Math.abs(computed.correction) > 0.01) {
         detail += ` (sensor offset ${formatTemp(computed.correction)}°C from the room target)`;
       }
-      if (base.reason) detail += ` — ${base.reason}`;
-      if (awayEco) detail += " — eco, nobody home";
+      reason = [base.reason, prewarm && "pre-warming for home", awayEco && "eco, nobody home"]
+        .filter(Boolean)
+        .join(" — ");
+      if (reason) detail += ` — ${reason}`;
     }
     summary.details.push(detail);
     summary.roomRows.push({
@@ -663,6 +693,7 @@ function summaryFor(current) {
       reading: formatTemp(deviceTemp),
       offset: computed ? formatTemp(computed.correction) : "—",
       detail,
+      reason: reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "",
     });
   }
 
@@ -738,6 +769,12 @@ function subtitleFor(current, summary) {
     return `Away — nobody home, ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
   }
   if (summary.waiting === current.groups.length) return "Waiting for room sensors";
+  if (summary.prewarm) {
+    const openNote = summary.openWindows.length
+      ? ` — ${summary.openWindows.length} window open`
+      : "";
+    return `Pre-warming — nobody home, holding ${formatTemp(plannedTargetFor(current, summary))}°C${openNote}`;
+  }
 
   const controlled = current.groups.length - summary.waiting;
   const target = formatTemp(plannedTargetFor(current, summary));
@@ -771,6 +808,9 @@ function statusText(current, summary) {
     return `Away — nobody home, ${offNoun(current)} off, ${formatTemp(current.cfg.target)}°C target kept`;
   }
   if (summary.waiting === current.groups.length) return "Waiting for room sensors";
+  if (summary.prewarm) {
+    return `Pre-warming — nobody home, holding ${target}°C`;
+  }
   if (summary.openWindows.length) {
     return `${word} off — ${summary.openWindows.length} window open`;
   }
@@ -791,7 +831,7 @@ function statusDevice(statePatch, subtitle) {
 }
 
 function publish(current) {
-  if (!current || current.stopped) return;
+  if (!current || current.stopped) return null;
   const summary = summaryFor(current);
   const weather = summary.weather;
   const details = summary.details.slice();
@@ -826,10 +866,30 @@ function publish(current) {
   current.api.updateDeviceState(STATUS_ID, patch);
 
   const subtitle = subtitleFor(current, summary);
-  if (subtitle === current.subtitle) return;
-  current.subtitle = subtitle;
-  // metadata.subtitle is metadata, not state: upsert only when it changes.
-  current.api.registerDevice(statusDevice(patch, subtitle));
+  if (subtitle !== current.subtitle) {
+    current.subtitle = subtitle;
+    // metadata.subtitle is metadata, not state: upsert only when it changes.
+    current.api.registerDevice(statusDevice(patch, subtitle));
+  }
+  return summary;
+}
+
+// Manual "coming home" trigger: hold the normal comfort target instead of Away
+// until someone is home or the pre-warm window (prewarm_minutes) expires.
+function prewarmNow(current) {
+  if (!current) return { ok: false, message: "Plugin is not running." };
+  if (!current.enabled) {
+    return { ok: false, message: "Adaptive Thermostat is paused — switch it on first." };
+  }
+  if (peopleHomeCount(current) !== 0) {
+    return { ok: false, message: "Away isn't active — the comfort target is already held." };
+  }
+  const minutes = Math.round(current.cfg.prewarmMs / 60000);
+  current.prewarmUntil = Number(current.now()) + current.cfg.prewarmMs;
+  writeSaved(current);
+  const target = formatTemp(plannedTargetFor(current, publish(current)));
+  log("info", `pre-warming for up to ${minutes} min from the app — holding ${target}°C`);
+  return { ok: true, message: `Pre-warming — holding ${target}°C for up to ${minutes} min.` };
 }
 
 // ── Event handling ───────────────────────────────────────────────────────────
@@ -887,6 +947,7 @@ function handleEvent(current, event) {
 function start(config, api) {
   stop();
   const cfg = readConfig(config || (api.getConfig && api.getConfig()));
+  const saved = readSaved();
   state = {
     api,
     cfg,
@@ -895,7 +956,8 @@ function start(config, api) {
     unassigned: 0,
     unsupported: 0,
     unsupportedAc: 0,
-    enabled: readEnabled(),
+    enabled: saved.enabled,
+    prewarmUntil: saved.prewarmUntil,
     subtitle: "Waiting for the hub's device list",
     timer: null,
     disposers: [],
@@ -922,7 +984,8 @@ function start(config, api) {
       const current = state;
       if (!current || current.stopped || id !== STATUS_ID || key !== "on") return;
       current.enabled = Boolean(value);
-      writeEnabled(current.enabled);
+      if (!current.enabled) current.prewarmUntil = 0;
+      writeSaved(current);
       publish(current);
       log("info", current.enabled ? "Enabled from the app" : "Paused from the app");
     }),
@@ -931,6 +994,7 @@ function start(config, api) {
   state.disposers.push(
     api.onAction(async (action) => {
       const current = state;
+      if (action === "adaptive.prewarm") return prewarmNow(current);
       if (action !== "testConfig") throw new Error(`unknown action: ${action}`);
       if (!current) return { ok: false, message: "Plugin is not running." };
       if (!current.enabled) return { ok: false, message: "Adaptive Thermostat is paused — switch it on first." };

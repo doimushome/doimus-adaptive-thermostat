@@ -52,9 +52,17 @@ planning. No upstream code included.
   28 °C for cooling ACs — instead of turning off, while **Off** sends every unit
   to Frost/Off and keeps the Room target. In Eco the sensor correction may only
   move a setpoint toward energy saving: a TRV never goes above the Away heating
-  target and a cooling AC never goes below the Away cooling target. Weather
+  target and a cooling AC never goes below the Away cooling target, and the
+  correction moves at most 1 °C past the Away target so a poor sensor offset
+  cannot leave a room well below it. Weather
   planning is skipped while Away. Away is ignored while no presence sensor feeds
   the aggregate, so a home without presence sensors never gets stuck in Away.
+- **Pre-warm now.** The plugin's **Pre-warm now** action (a button on the
+  Adaptive Thermostat screen) holds the normal comfort target — weather planning
+  included — instead of Away, so the house is warm when you get home. It clears
+  itself as soon as someone is home, or after the **Pre-warm duration**
+  (Advanced, 60 minutes by default); it works with both Away modes and does
+  nothing while nobody is Away.
 - **Manual override.** A hand change on a TRV or AC leaves that room alone for
   the override period. Echoes of our own commands do not count. The safety off
   (an open contact, Away, or the master switch) still wins over a hand power
@@ -67,8 +75,8 @@ planning. No upstream code included.
   subtitle (`Correcting 3 rooms to 21°C`) and a published `room_rows` array. The
   app renders it as four aligned columns — room, current temperature, setpoint
   and state (`Heat`, `Cool`, `Off`, `Eco`, `Manual`, `Wait`) — and reveals the
-  valve name, its own reading, the offset, the plan reason and the
-  plain-language explanation when a row is tapped.
+  valve name, its own reading, the sensor offset and a short `reason` when a
+  row is tapped.
 
 ## Setup
 
@@ -92,8 +100,9 @@ is waiting.
 Everything except the room target and the optional cooling target is under
 Advanced: correction limits, rounding step, check interval, override period,
 echo tolerance, mild-weather threshold and drop, pre-cooling target/threshold/
-window, the pre-cooling timezone, and **Send notifications** (on by default —
-push when an open window turns a thermostat off and when it closes again).
+window, the pre-cooling timezone, the pre-warm duration, and **Send
+notifications** (on by default — push when an open window turns a thermostat off
+and when it closes again).
 If a room is paired with the wrong sensor, fix its room assignment in the app.
 
 ## Limits
@@ -112,8 +121,9 @@ If a room is paired with the wrong sensor, fix its room assignment in the app.
   untouched.
 - The hub's forecast is daily, not hourly, so pre-cooling follows the configured
   window on a hot-forecast day rather than an hourly temperature curve.
-- There is pre-arrival conditioning only on arrival: the comfort target resumes
-  the moment someone is home again.
+- There is pre-arrival conditioning only on arrival (or through the manual
+  **Pre-warm now** action): the comfort target resumes the moment someone is
+  home again, and the hub has no geolocation trigger.
 - Adding a new thermostat, sensor, air conditioner or contact needs a plugin
   restart (or a config save) to refresh the device snapshot; live events then
   keep the known rooms current.
