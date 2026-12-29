@@ -50,10 +50,10 @@ function log(level, message) {
   }
 }
 
-function notify(current, body) {
+function notify(current, body, options) {
   if (!current || !current.cfg.notify) return;
   if (typeof current.api.notify !== "function") return;
-  current.api.notify("Adaptive Thermostat", body, { deviceId: STATUS_ID });
+  current.api.notify("Adaptive Thermostat", body, { deviceId: STATUS_ID }, options);
 }
 
 function stateFile() {
@@ -67,9 +67,18 @@ function readSaved() {
     return {
       enabled: typeof saved.enabled === "boolean" ? saved.enabled : true,
       prewarmUntil: Number.isFinite(saved.prewarmUntil) ? saved.prewarmUntil : 0,
+      peopleZeroSince: Number.isFinite(saved.peopleZeroSince) ? saved.peopleZeroSince : 0,
+      awayPromptedFor: Number.isFinite(saved.awayPromptedFor) ? saved.awayPromptedFor : 0,
+      awayConfirmedFor: Number.isFinite(saved.awayConfirmedFor) ? saved.awayConfirmedFor : 0,
     };
   } catch {
-    return { enabled: true, prewarmUntil: 0 };
+    return {
+      enabled: true,
+      prewarmUntil: 0,
+      peopleZeroSince: 0,
+      awayPromptedFor: 0,
+      awayConfirmedFor: 0,
+    };
   }
 }
 
@@ -81,6 +90,9 @@ function writeSaved(current) {
     fs.writeFileSync(tmp, JSON.stringify({
       enabled: current.enabled,
       prewarmUntil: current.prewarmUntil,
+      peopleZeroSince: current.peopleZeroSince,
+      awayPromptedFor: current.awayPromptedFor,
+      awayConfirmedFor: current.awayConfirmedFor,
     }), { mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch (error) {
@@ -141,6 +153,8 @@ function readConfig(raw) {
     overrideMs: Math.max(0, num(cfg.override_minutes, 30)) * 60000,
     echoTolerance: Math.max(0, num(cfg.echo_tolerance_c, 0.25)),
     followPresence: cfg.follow_presence === true || cfg.follow_presence === "true",
+    awayPromptMs: Math.max(0, num(cfg.away_prompt_minutes, 15)) * 60000,
+    awayAutoMs: Math.max(1, num(cfg.away_auto_hours, 12)) * 3600000,
     awayMode: cfg.away_mode === "off" ? "off" : "eco",
     awayTarget: clamp(num(cfg.away_temperature_c, 16), 5, 35),
     awayCoolingTarget: clamp(num(cfg.away_cooling_target_c, 28), 5, 35),
@@ -330,6 +344,26 @@ function peopleHomeCount(current) {
   return known ? count : null;
 }
 
+function clearZeroSession(current) {
+  if (!current.peopleZeroSince && !current.awayPromptedFor && !current.awayConfirmedFor) return;
+  current.peopleZeroSince = 0;
+  current.awayPromptedFor = 0;
+  current.awayConfirmedFor = 0;
+  writeSaved(current);
+}
+
+// With notifications disabled there is no confirmation button to answer, so
+// the prompt window becomes the automatic-Away delay instead of 12 hours.
+function effectiveAwayAutoMs(current) {
+  return current.cfg.notify ? current.cfg.awayAutoMs : current.cfg.awayPromptMs;
+}
+
+function awayIsActive(current) {
+  if (peopleHomeCount(current) !== 0 || !current.peopleZeroSince) return false;
+  if (current.awayConfirmedFor === current.peopleZeroSince) return true;
+  return Number(current.now()) - current.peopleZeroSince >= effectiveAwayAutoMs(current);
+}
+
 function labelFor(entry) {
   return [entry.room, entry.name || entry.id].filter(Boolean).join(" · ");
 }
@@ -472,13 +506,27 @@ function summaryFor(current) {
     heatingGroups: 0,
     away: false,
     awayEco: false,
+    awayPending: false,
     prewarm: false,
     plannedTarget: null,
     planReason: "",
     plannedTargets: [],
   };
   const now = Number(current.now());
-  const peopleAway = peopleHomeCount(current) === 0;
+  const rawZero = peopleHomeCount(current) === 0;
+  if (!rawZero) {
+    clearZeroSession(current);
+  } else if (!current.peopleZeroSince || now < current.peopleZeroSince) {
+    current.peopleZeroSince = now;
+    current.awayPromptedFor = 0;
+    current.awayConfirmedFor = 0;
+    writeSaved(current);
+  }
+  const confirmedAway = rawZero && current.awayConfirmedFor === current.peopleZeroSince;
+  const autoElapsed = rawZero && current.peopleZeroSince > 0 &&
+    now - current.peopleZeroSince >= effectiveAwayAutoMs(current);
+  const peopleAway = rawZero && (confirmedAway || autoElapsed);
+  const awayPending = rawZero && !peopleAway;
   const prewarm = peopleAway && current.prewarmUntil > now;
   if (current.prewarmUntil && !prewarm) {
     current.prewarmUntil = 0;
@@ -490,6 +538,7 @@ function summaryFor(current) {
   const weather = weatherInfo(current);
   summary.away = away;
   summary.awayEco = awayEco;
+  summary.awayPending = awayPending;
   summary.prewarm = prewarm;
   summary.weather = weather;
   let firstReason = "";
@@ -678,7 +727,8 @@ function summaryFor(current) {
       if (Math.abs(computed.correction) > 0.01) {
         detail += ` (sensor offset ${formatTemp(computed.correction)}°C from the room target)`;
       }
-      reason = [base.reason, prewarm && "pre-warming for home", awayEco && "eco, nobody home"]
+      reason = [base.reason, prewarm && "pre-warming for home", awayEco && "eco, nobody home",
+        summary.awayPending && "awaiting confirmation"]
         .filter(Boolean)
         .join(" — ");
       if (reason) detail += ` — ${reason}`;
@@ -785,13 +835,14 @@ function subtitleFor(current, summary) {
   const unassignedNote = current.unassigned > 0
     ? ` — ${current.unassigned} thermostat${current.unassigned === 1 ? "" : "s"} without a room`
     : "";
+  const pendingNote = summary.awayPending ? " — nobody home, Away awaiting confirmation" : "";
   const word = actionWord(summary);
   if (summary.openWindows.length) {
-    return `${scope} — ${summary.openWindows.length} window open, ${word} off${unassignedNote}`;
+    return `${scope} — ${summary.openWindows.length} window open, ${word} off${unassignedNote}${pendingNote}`;
   }
-  if (summary.overridden) return `${scope} — ${summary.overridden} target set by hand${unassignedNote}`;
+  if (summary.overridden) return `${scope} — ${summary.overridden} target set by hand${unassignedNote}${pendingNote}`;
   const reasonNote = summary.planReason ? ` — ${summary.planReason}` : "";
-  return `${scope}${reasonNote}${unassignedNote}`;
+  return `${scope}${reasonNote}${unassignedNote}${pendingNote}`;
 }
 
 function statusText(current, summary) {
@@ -812,12 +863,40 @@ function statusText(current, summary) {
   if (summary.prewarm) {
     return `Pre-warming — nobody home, holding ${target}°C`;
   }
+  const pendingNote = summary.awayPending ? " — nobody home, Away awaiting confirmation" : "";
   if (summary.openWindows.length) {
-    return `${word} off — ${summary.openWindows.length} window open`;
+    return `${word} off — ${summary.openWindows.length} window open${pendingNote}`;
   }
-  if (summary.allPaused) return `${word} off — changed by hand`;
+  if (summary.allPaused) return `${word} off — changed by hand${pendingNote}`;
   const reasonNote = summary.planReason ? ` — ${summary.planReason}` : "";
-  return `${word} to ${target}°C${reasonNote}`;
+  return `${word} to ${target}°C${reasonNote}${pendingNote}`;
+}
+
+function maybePromptAway(current, summary) {
+  if (!current.cfg.notify) return;
+  if (!summary.awayPending) return;
+  const zeroSince = current.peopleZeroSince;
+  if (!zeroSince) return;
+  const now = Number(current.now());
+  if (now - zeroSince < current.cfg.awayPromptMs) return;
+  if (current.awayPromptedFor === zeroSince) return;
+
+  current.awayPromptedFor = zeroSince;
+  writeSaved(current);
+  const minutes = Math.round(current.cfg.awayPromptMs / 60000);
+  const body = minutes > 0
+    ? `Nobody home for ${minutes} min — switch to Away mode?`
+    : "Nobody home — switch to Away mode?";
+  const remainingMs = Math.max(0, current.cfg.awayAutoMs - (now - zeroSince));
+  const ttlSeconds = Math.min(24 * 3600, Math.max(60, Math.ceil((remainingMs + 3600000) / 1000)));
+  notify(current, body, {
+    actions: [{
+      title: "Switch to Away",
+      action: "adaptive.away.confirm",
+      ttlSeconds,
+    }],
+  });
+  log("info", `Asked to confirm Away — ${body}`);
 }
 
 function statusDevice(statePatch, subtitle) {
@@ -834,6 +913,7 @@ function statusDevice(statePatch, subtitle) {
 function publish(current) {
   if (!current || current.stopped) return null;
   const summary = summaryFor(current);
+  maybePromptAway(current, summary);
   const weather = summary.weather;
   const details = summary.details.slice();
   if (weather.outdoor !== null || weather.forecastHigh !== null) {
@@ -875,6 +955,29 @@ function publish(current) {
   return summary;
 }
 
+// Confirm Away from the notification action button. Ignored when somebody is
+// back (a stale notification tapped after returning) — confirming never
+// overrides the home state.
+function confirmAway(current) {
+  if (!current) return { ok: false, message: "Plugin is not running." };
+  if (peopleHomeCount(current) !== 0) {
+    return { ok: false, message: "Someone is home — Away stays off." };
+  }
+  if (!current.peopleZeroSince) {
+    current.peopleZeroSince = Number(current.now());
+    current.awayPromptedFor = current.peopleZeroSince;
+    writeSaved(current);
+  }
+  if (current.awayConfirmedFor === current.peopleZeroSince) {
+    return { ok: true, message: "Away is already active." };
+  }
+  current.awayConfirmedFor = current.peopleZeroSince;
+  writeSaved(current);
+  publish(current);
+  log("info", "Away confirmed from the notification");
+  return { ok: true, message: "Away started." };
+}
+
 // Manual "coming home" trigger: hold the normal comfort target instead of Away
 // until someone is home or the pre-warm window (prewarm_minutes) expires.
 function prewarmNow(current) {
@@ -882,7 +985,7 @@ function prewarmNow(current) {
   if (!current.enabled) {
     return { ok: false, message: "Adaptive Thermostat is paused — switch it on first." };
   }
-  if (peopleHomeCount(current) !== 0) {
+  if (!awayIsActive(current)) {
     return { ok: false, message: "Away isn't active — the comfort target is already held." };
   }
   const minutes = Math.round(current.cfg.prewarmMs / 60000);
@@ -959,6 +1062,9 @@ function start(config, api) {
     unsupportedAc: 0,
     enabled: saved.enabled,
     prewarmUntil: saved.prewarmUntil,
+    peopleZeroSince: saved.peopleZeroSince,
+    awayPromptedFor: saved.awayPromptedFor,
+    awayConfirmedFor: saved.awayConfirmedFor,
     subtitle: "Waiting for the hub's device list",
     timer: null,
     disposers: [],
@@ -996,6 +1102,7 @@ function start(config, api) {
     api.onAction(async (action) => {
       const current = state;
       if (action === "adaptive.prewarm") return prewarmNow(current);
+      if (action === "adaptive.away.confirm") return confirmAway(current);
       if (action !== "testConfig") throw new Error(`unknown action: ${action}`);
       if (!current) return { ok: false, message: "Plugin is not running." };
       if (!current.enabled) return { ok: false, message: "Adaptive Thermostat is paused — switch it on first." };

@@ -21,7 +21,25 @@
         "type": "boolean",
         "title": "Away when nobody is home",
         "default": false,
-        "description": "Switch the thermostats to Away mode when People at home reads zero, and resume when someone is back. Needs at least one presence sensor."
+        "description": "Ask to switch the thermostats to Away mode when People at home reads zero, and resume when someone is back. Needs at least one presence sensor."
+      },
+      "away_prompt_minutes": {
+        "type": "integer",
+        "title": "Ask to start Away after (minutes)",
+        "default": 15,
+        "minimum": 0,
+        "maximum": 180,
+        "advanced": true,
+        "description": "How long People at home must stay at zero before the confirmation notification is sent. 0 asks at the first zero reading."
+      },
+      "away_auto_hours": {
+        "type": "integer",
+        "title": "Start Away automatically after (hours)",
+        "default": 12,
+        "minimum": 1,
+        "maximum": 48,
+        "advanced": true,
+        "description": "If the confirmation notification is not answered, switch to Away after this long with People at home at zero."
       },
       "away_mode": {
         "type": "string",

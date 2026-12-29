@@ -70,7 +70,7 @@ function harness(config, devices = []) {
     },
     getConfig: () => config,
     log: (level, message) => h.logs.push({ level, message }),
-    notify: (title, body, data) => h.notifications.push({ title, body, data }),
+    notify: (title, body, data, options) => h.notifications.push({ title, body, data, options }),
   };
   h.emit = (ev) => h.handlers.event && h.handlers.event(ev);
   h.command = (...args) => h.handlers.command && h.handlers.command(...args);
@@ -200,6 +200,11 @@ function nestAc(overrides = {}, roomName = "Living room") {
 }
 
 const event = (deviceId, state) => ({ deviceId, state });
+
+async function enterAway(h) {
+  h.emit(event("people-at-home", { people_home: 0 }));
+  return h.action("adaptive.away.confirm");
+}
 
 function boot(
   config = BASE,
@@ -1002,7 +1007,7 @@ describe("air conditioners", () => {
 });
 
 describe("away with presence", () => {
-  test("off mode follows people_home when the away option is on", () => {
+  test("off mode follows people_home when the away option is on", async () => {
     const cfg = { ...BASE, follow_presence: true, away_mode: "off" };
     const h = harness(cfg, [
       trv({}, "Living room"),
@@ -1015,7 +1020,7 @@ describe("away with presence", () => {
     assert.strictEqual(h.status().state, "heating");
 
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "heating_state", value: 0 },
     ]);
@@ -1034,7 +1039,7 @@ describe("away with presence", () => {
     plugin.stop();
   });
 
-  test("off mode pauses an AC and restores it when someone returns", () => {
+  test("off mode pauses an AC and restores it when someone returns", async () => {
     const cfg = { ...BASE, follow_presence: true, away_mode: "off" };
     const h = harness(cfg, [
       onectaAc(),
@@ -1045,7 +1050,7 @@ describe("away with presence", () => {
     ]);
     plugin.start(cfg, h.api);
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
       { id: "onecta-ac", key: "on", value: false },
     ]);
@@ -1057,7 +1062,7 @@ describe("away with presence", () => {
     plugin.stop();
   });
 
-  test("eco mode holds the Away heating target instead of switching off", () => {
+  test("eco mode holds the Away heating target instead of switching off", async () => {
     const cfg = { ...BASE, follow_presence: true };
     const h = harness(cfg, [
       trv({}, "Living room"),
@@ -1068,7 +1073,7 @@ describe("away with presence", () => {
     ]);
     plugin.start(cfg, h.api);
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "target_temp", value: 15 },
     ]);
@@ -1091,7 +1096,7 @@ describe("away with presence", () => {
     plugin.stop();
   });
 
-  test("eco mode caps how far the sensor offset pulls a TRV below the Away target", () => {
+  test("eco mode caps how far the sensor offset pulls a TRV below the Away target", async () => {
     const cfg = { ...BASE, follow_presence: true, away_temperature_c: 17 };
     const h = harness(cfg, [
       trv({ temperature: 14.4 }, "Bedroom"),
@@ -1102,7 +1107,7 @@ describe("away with presence", () => {
     ]);
     plugin.start(cfg, h.api);
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "target_temp", value: 16 },
     ]);
@@ -1112,7 +1117,7 @@ describe("away with presence", () => {
     plugin.stop();
   });
 
-  test("eco mode caps how far the sensor offset raises a cooling AC above the Away target", () => {
+  test("eco mode caps how far the sensor offset raises a cooling AC above the Away target", async () => {
     const cfg = { ...BASE, follow_presence: true, away_cooling_target_c: 28 };
     const h = harness(cfg, [
       onectaAc({ temperature: 31 }, "Living room"),
@@ -1123,7 +1128,7 @@ describe("away with presence", () => {
     ]);
     plugin.start(cfg, h.api);
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
       { id: "onecta-ac", key: "target_temp", value: 29 },
     ]);
@@ -1131,7 +1136,7 @@ describe("away with presence", () => {
     plugin.stop();
   });
 
-  test("eco mode never sets a TRV above the Away heating target", () => {
+  test("eco mode never sets a TRV above the Away heating target", async () => {
     const cfg = { ...BASE, follow_presence: true };
     const h = harness(cfg, [
       trv({ temperature: 22 }, "Living room"),
@@ -1142,7 +1147,7 @@ describe("away with presence", () => {
     ]);
     plugin.start(cfg, h.api);
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "target_temp", value: 16 },
     ]);
@@ -1152,7 +1157,7 @@ describe("away with presence", () => {
     plugin.stop();
   });
 
-  test("eco mode uses the Away cooling target for a cooling AC", () => {
+  test("eco mode uses the Away cooling target for a cooling AC", async () => {
     const cfg = { ...BASE, follow_presence: true, away_cooling_target_c: 30 };
     const h = harness(cfg, [
       onectaAc(),
@@ -1163,7 +1168,7 @@ describe("away with presence", () => {
     ]);
     plugin.start(cfg, h.api);
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
       { id: "onecta-ac", key: "target_temp", value: 30 },
     ]);
@@ -1211,6 +1216,183 @@ describe("away with presence", () => {
   });
 });
 
+describe("away confirmation", () => {
+  const NOW = 1_000_000_000;
+  const MIN = 60 * 1000;
+  const HOUR = 60 * MIN;
+
+  function confirmHarness(config = {}) {
+    const cfg = { ...BASE, follow_presence: true, ...config };
+    const h = harness(cfg, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(1),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    plugin.__setNow(() => NOW);
+    h.clearCommands();
+    h.notifications.length = 0;
+    return h;
+  }
+
+  test("waits for the prompt window, asks once, and starts Away on confirm", async () => {
+    const h = confirmHarness();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    assert.strictEqual(h.notifications.length, 0);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.match(h.status().status_text, /nobody home, Away awaiting confirmation/);
+    assert.match(h.subtitle(), /nobody home, Away awaiting confirmation/);
+
+    plugin.__setNow(() => NOW + 15 * MIN - 1);
+    plugin.__tick();
+    assert.strictEqual(h.notifications.length, 0);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+
+    plugin.__setNow(() => NOW + 15 * MIN);
+    plugin.__tick();
+    assert.strictEqual(h.notifications.length, 1);
+    const sent = h.notifications[0];
+    assert.strictEqual(sent.title, "Adaptive Thermostat");
+    assert.match(sent.body, /Nobody home for 15 min/);
+    assert.strictEqual(sent.data.deviceId, STATUS_ID);
+    assert.strictEqual(sent.options.actions.length, 1);
+    assert.strictEqual(sent.options.actions[0].title, "Switch to Away");
+    assert.strictEqual(sent.options.actions[0].action, "adaptive.away.confirm");
+    assert.ok(sent.options.actions[0].ttlSeconds >= 11 * 3600);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+
+    plugin.__tick();
+    assert.strictEqual(h.notifications.length, 1);
+
+    const result = await h.action("adaptive.away.confirm");
+    assert.strictEqual(result.ok, true);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 15 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
+    plugin.stop();
+  });
+
+  test("starts Away automatically after 12 hours if the prompt is unanswered", () => {
+    const h = confirmHarness();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    plugin.__setNow(() => NOW + 12 * HOUR - 1);
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.match(h.status().status_text, /Away awaiting confirmation/);
+
+    plugin.__setNow(() => NOW + 12 * HOUR);
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 15 },
+    ]);
+    assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
+    plugin.stop();
+  });
+
+  test("returning home resets the episode and a later zero asks again", () => {
+    const h = confirmHarness();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    plugin.__setNow(() => NOW + 15 * MIN);
+    plugin.__tick();
+    assert.strictEqual(h.notifications.length, 1);
+
+    h.emit(event("people-at-home", { people_home: 1 }));
+    plugin.__setNow(() => NOW + 20 * MIN);
+    h.emit(event("people-at-home", { people_home: 0 }));
+    plugin.__setNow(() => NOW + 30 * MIN);
+    plugin.__tick();
+    assert.strictEqual(h.notifications.length, 1);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+
+    plugin.__setNow(() => NOW + 35 * MIN);
+    plugin.__tick();
+    assert.strictEqual(h.notifications.length, 2);
+    plugin.stop();
+  });
+
+  test("confirming after someone returned is rejected", async () => {
+    const h = confirmHarness();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    plugin.__setNow(() => NOW + 15 * MIN);
+    plugin.__tick();
+    assert.strictEqual(h.notifications.length, 1);
+
+    h.emit(event("people-at-home", { people_home: 1 }));
+    h.clearCommands();
+    const result = await h.action("adaptive.away.confirm");
+    assert.strictEqual(result.ok, false);
+    assert.match(result.message, /Someone is home/);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().state, "heating");
+    plugin.stop();
+  });
+
+  test("without notifications Away starts after the ask window instead of waiting 12 hours", () => {
+    const h = confirmHarness({ notify: false });
+    h.emit(event("people-at-home", { people_home: 0 }));
+    plugin.__setNow(() => NOW + 15 * MIN - 1);
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+
+    plugin.__setNow(() => NOW + 15 * MIN);
+    plugin.__tick();
+    assert.strictEqual(h.notifications.length, 0);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 15 },
+    ]);
+    plugin.stop();
+  });
+
+  test("persists the zero episode and prompt across a plugin restart", async () => {
+    const T0 = Date.now();
+    const cfg = { ...BASE, follow_presence: true };
+    const baseDevices = [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ];
+    const h1 = harness(cfg, [...baseDevices, peopleAtHome(1), presenceFeeder(true)]);
+    plugin.start(cfg, h1.api);
+    plugin.__setNow(() => T0);
+    h1.clearCommands();
+    h1.notifications.length = 0;
+    h1.emit(event("people-at-home", { people_home: 0 }));
+    plugin.__setNow(() => T0 + 15 * MIN);
+    plugin.__tick();
+    assert.strictEqual(h1.notifications.length, 1);
+    plugin.stop();
+
+    const h2 = harness(cfg, [...baseDevices.map((device) => ({ ...device })), peopleAtHome(0), presenceFeeder(true)]);
+    plugin.start(cfg, h2.api);
+    h2.clearCommands();
+    h2.notifications.length = 0;
+    plugin.__setNow(() => T0 + 20 * MIN);
+    plugin.__tick();
+    assert.strictEqual(h2.notifications.length, 0);
+    assert.match(h2.status().status_text, /Away awaiting confirmation/);
+
+    plugin.__setNow(() => T0 + 12 * HOUR);
+    h2.clearCommands();
+    plugin.__tick();
+    assert.deepStrictEqual(h2.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 15 },
+    ]);
+    plugin.stop();
+  });
+
+  test("pre-warm is refused while Away awaits confirmation", async () => {
+    const h = confirmHarness();
+    h.emit(event("people-at-home", { people_home: 0 }));
+    const result = await h.action("adaptive.prewarm");
+    assert.strictEqual(result.ok, false);
+    assert.match(result.message, /comfort target is already held/);
+    plugin.stop();
+  });
+});
+
 describe("pre-warm", () => {
   const NOW = 1_000_000_000;
 
@@ -1224,17 +1406,18 @@ describe("pre-warm", () => {
     ]);
   }
 
-  function startAway(config = { ...BASE, follow_presence: true }) {
-    const h = prewarmHarness(config, 1);
-    plugin.start(config, h.api);
+  async function startAway(config = {}) {
+    const cfg = { ...BASE, follow_presence: true, ...config };
+    const h = prewarmHarness(cfg, 1);
+    plugin.start(cfg, h.api);
     plugin.__setNow(() => NOW);
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     return h;
   }
 
   test("pre-warm holds the comfort target while away, then returns to Away eco", async () => {
-    const h = startAway();
+    const h = await startAway();
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "target_temp", value: 15 },
     ]);
@@ -1267,11 +1450,11 @@ describe("pre-warm", () => {
   });
 
   test("pre-warm clears itself when someone comes home", async () => {
-    const h = startAway();
+    const h = await startAway();
     await h.action("adaptive.prewarm");
     h.emit(event("people-at-home", { people_home: 1 }));
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "target_temp", value: 15 },
     ]);
@@ -1280,7 +1463,7 @@ describe("pre-warm", () => {
   });
 
   test("pre-warm re-enables heating while Away mode is off", async () => {
-    const h = startAway({ ...BASE, follow_presence: true, away_mode: "off" });
+    const h = await startAway({ away_mode: "off" });
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "heating_state", value: 0 },
     ]);
@@ -1460,7 +1643,7 @@ describe("weather planning", () => {
     plugin.stop();
   });
 
-  test("away eco skips weather planning and restores the planned target on arrival", () => {
+  test("away eco skips weather planning and restores the planned target on arrival", async () => {
     const cfg = { ...BASE, follow_presence: true };
     const h = harness(cfg, [
       weather(16),
@@ -1475,7 +1658,7 @@ describe("weather planning", () => {
     assert.strictEqual(h.commandsTo("trv-1").at(-1).value, 18.5);
 
     h.clearCommands();
-    h.emit(event("people-at-home", { people_home: 0 }));
+    await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "target_temp", value: 15 },
     ]);

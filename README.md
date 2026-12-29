@@ -45,9 +45,15 @@ planning. No upstream code included.
 - **Away with presence.** Turning the master switch off sends every TRV to
   Frost/Off and every AC to off, and keeps the room target untouched, so
   switching it back on resumes the same target. Turn on **Away when nobody is
-  home** and the processor follows the hub's `people-at-home` aggregate: when
-  `people_home` reaches 0 it switches to Away, and when someone returns it
-  resumes straight to the weather-aware comfort target. **Away mode** picks what
+  home** and the processor follows the hub's `people-at-home` aggregate. When
+  `people_home` has stayed at 0 for **Ask to start Away after** (15 minutes by
+  default), a push notification asks to switch to Away; tapping its action
+  starts Away immediately. If the notification is not answered, Away starts
+  automatically after **Start Away automatically after** (12 hours by default)
+  with `people_home` still at 0. When someone returns, the processor resumes
+  straight to the weather-aware comfort target. With **Send notifications** off
+  there is no confirmation button to answer, so Away starts after the ask
+  window instead. **Away mode** picks what
   Away does: **Eco** (the default) holds the Away targets — 16 °C for heating,
   28 °C for cooling ACs — instead of turning off, while **Off** sends every unit
   to Frost/Off and keeps the Room target. In Eco the sensor correction may only
@@ -100,9 +106,10 @@ is waiting.
 Everything except the room target and the optional cooling target is under
 Advanced: correction limits, rounding step, check interval, override period,
 echo tolerance, mild-weather threshold and drop, pre-cooling target/threshold/
-window, the pre-cooling timezone, the pre-warm duration, and **Send
-notifications** (on by default — push when an open window turns a thermostat off
-and when it closes again).
+window, the pre-cooling timezone, the pre-warm duration, the Away confirmation
+ask window and automatic-away hours, and **Send notifications** (on by default —
+push when an open window turns a thermostat off, when it closes again, and the
+Away confirmation ask).
 If a room is paired with the wrong sensor, fix its room assignment in the app.
 
 ## Limits
@@ -130,6 +137,9 @@ If a room is paired with the wrong sensor, fix its room assignment in the app.
 - No TPI, PID or MPC: the correction is a fixed, clamped offset. No schedules.
 - Pausing uses the TRV's own Frost/Off mode or the AC's power key; it does not
   use a proprietary "window open" mode if a unit has one.
+- The Away confirmation push is best-effort, and its action button is a one-time
+  token: if the notification is missed or dismissed, Away still starts
+  automatically after the automatic-away window.
 - Manual overrides live in memory: a restart resumes from the device mirror.
   The master switch is persisted under `DOIMUS_DATA`, so a restart or config
   save keeps it paused.
