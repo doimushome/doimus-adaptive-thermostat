@@ -43,6 +43,7 @@ function harness(config, devices = []) {
     commands: [],
     disposed: 0,
     logs: [],
+    notifications: [],
     subscribeCount: 0,
     handlers: { command: null, action: null, snapshot: null, event: null },
   };
@@ -69,6 +70,7 @@ function harness(config, devices = []) {
     },
     getConfig: () => config,
     log: (level, message) => h.logs.push({ level, message }),
+    notify: (title, body, data) => h.notifications.push({ title, body, data }),
   };
   h.emit = (ev) => h.handlers.event && h.handlers.event(ev);
   h.command = (...args) => h.handlers.command && h.handlers.command(...args);
@@ -1516,6 +1518,28 @@ describe("weather planning", () => {
     assert.match(result.message, /correction 1\.5°C, TRV target 18\.5°C/);
     plugin.stop();
   });
+});
+
+test("an open window notifies once, not on every tick or event", () => {
+  const h = boot();
+  h.emit(event("window-1", { contact: true }));
+  assert.deepStrictEqual(h.notifications.map((n) => n.body), [
+    "Living room: window open — heating off",
+  ]);
+
+  plugin.__tick();
+  plugin.__tick();
+  h.emit(event("room-1", { temperature: 21.7 }));
+  h.emit(event("trv-1", { temperature: 20.1 }));
+  assert.strictEqual(h.notifications.length, 1);
+
+  h.emit(event("window-1", { contact: false }));
+  plugin.__tick();
+  assert.deepStrictEqual(h.notifications.map((n) => n.body), [
+    "Living room: window open — heating off",
+    "Living room: window closed — heating back on",
+  ]);
+  plugin.stop();
 });
 
 test("stop clears the timer, disposes every handler and silences events", () => {

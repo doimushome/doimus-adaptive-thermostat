@@ -548,6 +548,7 @@ function summaryFor(current) {
         ? `${group.room}: window open — ${word} off`
         : `${group.room}: window closed — ${word} back on`);
     }
+    group.windowOpen = windowOpen;
 
     let powerNow = null;
     let isOffNow = false;
