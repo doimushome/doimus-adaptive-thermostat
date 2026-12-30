@@ -24,6 +24,12 @@ planning. No upstream code included.
   the room. The average difference between the room sensors and the unit is
   applied to the setpoint, clamped and rounded. Room 21.5 °C, unit 20 °C, target
   22 °C → unit target 20.5 °C.
+- **Battery-friendly smoothing.** Small corrections are held, not re-sent: once
+  a target is set, differences within **Setpoint deadband** (0.5 °C by default)
+  are ignored, and a unit gets at most one setpoint change per **Minimum minutes
+  between setpoint changes** (10 by default). Away, pre-warm, open windows and
+  moves of 2 °C or more still apply immediately. This keeps battery TRVs from
+  waking (and lighting their display) on every 0.5 °C correction.
 - **Winter: mild-weather heating.** When the outside temperature is at least
   **Mild weather above** (15 °C), the heating target drops by **Mild-weather
   heating drop** (2 °C). Cold weather keeps the normal target.
@@ -105,11 +111,12 @@ is waiting.
 
 Everything except the room target and the optional cooling target is under
 Advanced: correction limits, rounding step, check interval, override period,
-echo tolerance, mild-weather threshold and drop, pre-cooling target/threshold/
-window, the pre-cooling timezone, the pre-warm duration, the Away confirmation
-ask window and automatic-away hours, and **Send notifications** (on by default —
-push when an open window turns a thermostat off, when it closes again, and the
-Away confirmation ask).
+echo tolerance, setpoint deadband, minimum minutes between setpoint changes,
+mild-weather threshold and drop, pre-cooling target/threshold/window, the
+pre-cooling timezone, the pre-warm duration, the Away confirmation ask window
+and automatic-away hours, and **Send notifications** (on by default — push when
+an open window turns a thermostat off, when it closes again, and the Away
+confirmation ask).
 If a room is paired with the wrong sensor, fix its room assignment in the app.
 
 ## Limits

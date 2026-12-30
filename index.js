@@ -152,6 +152,8 @@ function readConfig(raw) {
     intervalMs: Math.max(10, num(cfg.interval_seconds, 60)) * 1000,
     overrideMs: Math.max(0, num(cfg.override_minutes, 30)) * 60000,
     echoTolerance: Math.max(0, num(cfg.echo_tolerance_c, 0.25)),
+    deadband: Math.max(0, num(cfg.setpoint_deadband_c, 0.5)),
+    minWriteIntervalMs: Math.max(0, num(cfg.min_setpoint_interval_minutes, 10)) * 60000,
     followPresence: cfg.follow_presence === true || cfg.follow_presence === "true",
     awayPromptMs: Math.max(0, num(cfg.away_prompt_minutes, 15)) * 60000,
     awayAutoMs: Math.max(1, num(cfg.away_auto_hours, 12)) * 3600000,
@@ -405,6 +407,8 @@ function buildGroups(current) {
       overrideUntil: previous ? previous.overrideUntil : 0,
       lastIssued: previous ? previous.lastIssued : null,
       lastIssuedAt: previous ? previous.lastIssuedAt : 0,
+      lastWriteAt: previous ? previous.lastWriteAt : 0,
+      modeKey: previous ? previous.modeKey : "",
       powerOverrideUntil: previous ? previous.powerOverrideUntil : 0,
       lastIssuedPower: previous ? previous.lastIssuedPower : null,
       acForcedOff: previous ? Boolean(previous.acForcedOff) : false,
@@ -658,17 +662,34 @@ function summaryFor(current) {
     const canCorrect = enabled && !windowOpen && available && !overridden &&
       !powerOverride && !powerBlocked && !skipSetpoint;
     const paused = !enabled || windowOpen || powerBlocked || powerOverride || skipSetpoint;
+    const modeKey = `${awayEco ? "eco" : away ? "away" : "home"}|${enabled ? "on" : "off"}|${prewarm ? "prewarm" : "none"}|${windowOpen ? "open" : "closed"}`;
+    if (group.modeKey !== modeKey) {
+      group.modeKey = modeKey;
+      group.lastWriteAt = 0;
+    }
     if (device && canCorrect) {
       const wanted = computed.target;
       const have = temperature(device.values[TARGET_KEY]);
       const inEffect = group.lastIssued !== null &&
         Math.abs(group.lastIssued - wanted) <= current.cfg.echoTolerance;
-      const closeEnough = have !== null &&
-        Math.abs(have - wanted) <= current.cfg.echoTolerance;
-      if (!inEffect && !closeEnough) {
+      // After a target has been set, small differences around the unit's
+      // current setpoint are held: re-sending a 0.5 °C flip only wakes the
+      // battery valve for no comfort gain.
+      const tolerance = Math.max(
+        current.cfg.echoTolerance,
+        group.lastIssued !== null ? current.cfg.deadband : 0,
+      );
+      const closeEnough = have !== null && Math.abs(have - wanted) <= tolerance;
+      // A minimum interval between setpoint writes keeps the valve from being
+      // woken by every correction, except for a large move that matters.
+      const dwellActive = current.cfg.minWriteIntervalMs > 0 && group.lastWriteAt > 0 &&
+        now >= group.lastWriteAt && now - group.lastWriteAt < current.cfg.minWriteIntervalMs;
+      const bigChange = have !== null && Math.abs(have - wanted) >= 2;
+      if (!inEffect && !closeEnough && (!dwellActive || bigChange)) {
         current.api.setDeviceValue(group.id, TARGET_KEY, wanted);
         group.lastIssued = wanted;
         group.lastIssuedAt = now;
+        group.lastWriteAt = now;
         device.values[TARGET_KEY] = wanted; // optimistic; the echo confirms it
       }
     }
@@ -723,7 +744,8 @@ function summaryFor(current) {
       detail += ` — ${reason}`;
     } else {
       const readingWord = isAc ? "unit" : "valve";
-      detail += `, ${readingWord} reads ${formatTemp(deviceTemp)}°C → set to ${formatTemp(computed.target)}°C`;
+      const shownSet = effectiveSet === null ? computed.target : effectiveSet;
+      detail += `, ${readingWord} reads ${formatTemp(deviceTemp)}°C → set to ${formatTemp(shownSet)}°C`;
       if (Math.abs(computed.correction) > 0.01) {
         detail += ` (sensor offset ${formatTemp(computed.correction)}°C from the room target)`;
       }

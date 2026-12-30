@@ -120,6 +120,24 @@
         "advanced": true,
         "description": "Difference treated as an echo of our own command."
       },
+      "setpoint_deadband_c": {
+        "type": "number",
+        "title": "Setpoint deadband (°C)",
+        "default": 0.5,
+        "minimum": 0,
+        "maximum": 2,
+        "advanced": true,
+        "description": "Ignore small setpoint differences once a target is set. Absorbs 0.5 °C jitter without waking a battery valve; 0 reacts to every step."
+      },
+      "min_setpoint_interval_minutes": {
+        "type": "integer",
+        "title": "Minimum minutes between setpoint changes",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 240,
+        "advanced": true,
+        "description": "Wait at least this long before sending another setpoint to the same unit. Battery TRVs wake on every command; 0 disables the limiter."
+      },
       "precool_target_c": {
         "type": "number",
         "title": "Pre-cooling target (°C)",

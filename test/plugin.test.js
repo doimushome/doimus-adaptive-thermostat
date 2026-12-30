@@ -666,6 +666,95 @@ describe("external sensor correction", () => {
   });
 });
 
+describe("battery-friendly smoothing", () => {
+  test("small jitter within the deadband is not re-sent", () => {
+    const h = boot();
+    assert.strictEqual(h.commandsTo("trv-1").length, 1);
+    h.clearCommands();
+    plugin.__setNow(() => Date.now() + 11 * 60 * 1000);
+    // room 22.0, valve 20 -> offset 2.0 -> wanted 20.0, 0.5 from the held 20.5
+    h.emit(event("room-1", { temperature: 22 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().room_rows[0].set, "20.5");
+
+    // room 22.5 -> offset 2.5 -> wanted 19.5, 1.0 away: now it moves
+    h.emit(event("room-1", { temperature: 22.5 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 19.5 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].set, "19.5");
+    plugin.stop();
+  });
+
+  test("setpoint changes wait for the minimum interval", () => {
+    const h = boot();
+    h.clearCommands();
+    plugin.__setNow(() => Date.now());
+    h.emit(event("room-1", { temperature: 22.5 })); // wanted 19.5, 1.0 away
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().room_rows[0].set, "20.5");
+
+    plugin.__setNow(() => Date.now() + 11 * 60 * 1000);
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 19.5 },
+    ]);
+    plugin.stop();
+  });
+
+  test("a move of 2 °C or more bypasses the interval", () => {
+    const cfg = { ...BASE, max_correction_c: 5 };
+    const h = boot(cfg, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    h.clearCommands();
+    plugin.__setNow(() => Date.now());
+    h.emit(event("room-1", { temperature: 25.5 })); // offset 5.0 -> wanted 17
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 17 },
+    ]);
+    plugin.stop();
+  });
+
+  test("Away and coming home bypass the interval", async () => {
+    const cfg = { ...BASE, follow_presence: true };
+    const h = harness(cfg, [
+      trv({}, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+      peopleAtHome(1),
+      presenceFeeder(true),
+    ]);
+    plugin.start(cfg, h.api);
+    plugin.__setNow(() => Date.now());
+    h.clearCommands();
+    await enterAway(h);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 15 },
+    ]);
+
+    h.clearCommands();
+    h.emit(event("people-at-home", { people_home: 1 }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 20.5 },
+    ]);
+    plugin.stop();
+  });
+
+  test("deadband and interval can be tuned", () => {
+    const h = boot({ ...BASE, setpoint_deadband_c: 0, min_setpoint_interval_minutes: 0 });
+    plugin.__setNow(() => Date.now());
+    h.clearCommands();
+    h.emit(event("room-1", { temperature: 22 })); // wanted 20.0, 0.5 away
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 20 },
+    ]);
+    plugin.stop();
+  });
+});
+
 test("open contact pauses, closed contact restores the corrected target", () => {
   const h = boot();
   h.emit(event("window-1", { contact: true }));
