@@ -1079,6 +1079,7 @@ function start(config, api) {
     cfg,
     mirror: new Map(),
     groups: [],
+    loaded: false,
     unassigned: 0,
     unsupported: 0,
     unsupportedAc: 0,
@@ -1131,13 +1132,16 @@ function start(config, api) {
 
       const ready = current.groups.filter((group) => group.info && group.info.canCorrect);
       if (!ready.length) {
+        if (!current.loaded) {
+          return { ok: false, message: "Still waiting for the hub's device list — try again in a moment." };
+        }
         const first = current.groups[0];
         const message = !first
           ? current.unassigned > 0
             ? `${current.unassigned} thermostat${current.unassigned === 1 ? "" : "s"} without a room — assign rooms in the app.`
             : current.unsupportedAc > 0
               ? `${current.unsupportedAc} air conditioner${current.unsupportedAc === 1 ? "" : "s"} without a power control.`
-              : "No thermostats with a target temperature found. Give your TRVs a room in the app."
+              : "No thermostats with a target temperature found."
           : first.info && first.info.windowOpen
             ? `Window open — ${first.info.cooling ? "cooling" : "heating"} is off in every room.`
             : first.note || "Waiting for temperature readings.";
@@ -1159,6 +1163,7 @@ function start(config, api) {
       if (!current || current.stopped) return;
       current.mirror.clear();
       for (const device of Array.isArray(devices) ? devices : []) noteMirror(current, device);
+      current.loaded = true;
       current.groups = buildGroups(current);
       log("info", `Using ${current.groups.length} room(s) from hub device assignments`);
       publish(current);

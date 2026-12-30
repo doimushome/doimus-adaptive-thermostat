@@ -865,6 +865,20 @@ describe("safe commands", () => {
     assert.match(result.message, /thermostat without a room — assign rooms in the app/);
     plugin.stop();
   });
+
+  test("testConfig waits for the device list instead of blaming missing rooms", async () => {
+    const h = harness(AUTO, twoRooms());
+    h.api.subscribeDeviceEvents = () => { h.subscribeCount++; };
+    plugin.start(AUTO, h.api);
+    const pending = await h.action("testConfig");
+    assert.strictEqual(pending.ok, false);
+    assert.match(pending.message, /device list/);
+    h.handlers.snapshot(twoRooms());
+    const ready = await h.action("testConfig");
+    assert.strictEqual(ready.ok, true);
+    assert.match(ready.message, /2 rooms ready/);
+    plugin.stop();
+  });
 });
 
 describe("air conditioners", () => {
