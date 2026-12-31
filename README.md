@@ -54,8 +54,8 @@ planning. No upstream code included.
   the unit off: `heating_state: 0` for a TRV, or the AC's power key
   (`on: false`, `heating_mode: 0`, …). Opening a window briefly does nothing; that
   delay can be set to 0 to react at once. The setpoint is left alone, so the
-  activity history never reads `5 °C → 20.5 °C`; the hub logs the transition as
-  turned off / turned on. Closing the contact restores heating and the corrected
+  activity history never reads `5 °C → 22 °C`; the hub logs the transition as
+  turned off / turned on. Closing the contact restores heating and the active
   target straight away — an AC is restored only if it was on before it was
   switched off.
 - **Away with presence.** Turning the master switch off sends every TRV to
@@ -98,6 +98,58 @@ planning. No upstream code included.
   and state (`Heat`, `Cool`, `Idle`, `Off`, `Eco`, `Manual`, `Wait`) — and
   reveals the valve name, its own reading, the sensor offset and a short
   `reason` when a row is tapped.
+
+## How it works
+
+The plugin recomputes each room on every check (**Check interval**, 60 seconds
+by default) and on every relevant device event. The room sensor is the source
+of truth; the unit's own reading is only used to position its setpoint.
+
+1. **The room sensor decides demand.** The average of the room's temperature
+   sensors is compared with the target — the Room target, or the Cooling target
+   for an air conditioner, adjusted by weather or Away. With **Setpoint
+   deadband** 0.5 °C the room must drop below `target − 0.25` to start heating
+   and rise above `target + 0.25` to stop; cooling is mirrored. The demand is
+   remembered between ticks, so a 0.1 °C reading jiggle cannot toggle the
+   valve. On a fresh start inside the band, demand starts from whether the
+   room is below or above the target.
+2. **While calling, the setpoint keeps the valve open.** For a TRV it is
+   `max(room target, valve reading + max(target − room, 1 °C))`. A window valve
+   reading 16.9 °C in an 18.6 °C room aiming at 19.5 °C is set to **19.5 °C** —
+   never below the room target because the valve happens to read colder. A
+   valve that reads warmer than the room gets a lead above its own reading, so
+   it keeps heating until the room actually reaches the target. For a cooling
+   AC it is mirrored: `min(cooling target, unit reading − max(room − target,
+   1 °C))`, so a unit reading warmer than the room does not raise the setpoint
+   above the cooling target.
+3. **When the room is satisfied it is Idle and the valve closes.** The
+   setpoint moves just below the unit's reading for heating (`reading − 0.5 °C`,
+   `reading + 0.5 °C` for a cooling AC), which makes the unit's own thermostat
+   close its valve. While idle the setpoint follows the reading as it cools, so
+   the valve cannot re-open by itself. The room row shows `Idle` and the offset
+   as `—`.
+4. **Rounding and limits.** The setpoint is snapped to **Setpoint step**
+   (0.5 °C) in the direction that keeps the lead while calling (up for heating,
+   down for cooling) and the other way when satisfied, so rounding never undoes
+   the command. **Smallest/Largest correction** clamp how far a calling
+   setpoint may move from the room target; the device's own min/max and the
+   Away targets bound the rest. The correction value is how far the calling
+   setpoint sits from the room target: `0` when it is the target itself, `—`
+   when idle.
+5. **Why not subtract the valve's reading?** A TRV near a window or radiator
+   measures a different spot than the room, and that gap moves with heating (it
+   can read ~2 °C colder when idle and ~2 °C warmer while the radiator runs).
+   Subtracting that moving gap from the target pushed the setpoint below the
+   requested temperature and held the room short of it (19.5 °C target, 18.7 °C
+   room, 16.9 °C valve gave 17.5 °C). Now the room sensor drives the demand and
+   the unit's reading only positions its valve relative to the request.
+6. **Battery-friendly writes.** Once a setpoint is set, differences within the
+   deadband are ignored and a unit gets at most one setpoint change per
+   **Minimum minutes between setpoint changes** (10 min by default); a demand
+   flip, Away, pre-warm and moves of 2 °C or more apply at once.
+
+Open windows, Away, pre-warm and hand overrides layer on top: they cut or shift
+the demand without changing the room target.
 
 ## Setup
 
