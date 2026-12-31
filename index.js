@@ -154,6 +154,7 @@ function readConfig(raw) {
     echoTolerance: Math.max(0, num(cfg.echo_tolerance_c, 0.25)),
     deadband: Math.max(0, num(cfg.setpoint_deadband_c, 0.5)),
     minWriteIntervalMs: Math.max(0, num(cfg.min_setpoint_interval_minutes, 10)) * 60000,
+    windowOpenDelayMs: Math.max(0, num(cfg.window_open_delay_minutes, 5)) * 60000,
     followPresence: cfg.follow_presence === true || cfg.follow_presence === "true",
     awayPromptMs: Math.max(0, num(cfg.away_prompt_minutes, 15)) * 60000,
     awayAutoMs: Math.max(1, num(cfg.away_auto_hours, 12)) * 3600000,
@@ -414,6 +415,7 @@ function buildGroups(current) {
       acForcedOff: previous ? Boolean(previous.acForcedOff) : false,
       acRestore: previous ? previous.acRestore : null,
       windowOpen: previous && previous.info ? previous.info.windowOpen : false,
+      windowOpenSince: previous ? previous.windowOpenSince || 0 : 0,
       info: null,
     };
   });
@@ -558,10 +560,17 @@ function summaryFor(current) {
     const roomTemp = average(sensorTemps);
     const deviceTemp = device ? temperature(device.values.temperature) : null;
     const available = Boolean(device) && roomTemp !== null;
-    const windowOpen = group.windowIds.some((id) => {
+    const contactOpen = group.windowIds.some((id) => {
       const contact = current.mirror.get(id);
       return Boolean(contact && contact.values.contact === true);
     });
+    if (contactOpen) {
+      if (!group.windowOpenSince || now < group.windowOpenSince) group.windowOpenSince = now;
+    } else {
+      group.windowOpenSince = 0;
+    }
+    const openForMs = contactOpen ? now - group.windowOpenSince : 0;
+    const windowOpen = contactOpen && openForMs >= current.cfg.windowOpenDelayMs;
     const overridden = group.overrideUntil > now;
     const powerOverride = group.powerOverrideUntil > now;
     const cooling = Boolean(isAc && ac &&
@@ -733,6 +742,12 @@ function summaryFor(current) {
       const freeCooling = cooling && weather.outdoor !== null && roomTemp !== null &&
         weather.outdoor < roomTemp;
       reason = `window open, ${word} off${freeCooling ? " (free cooling)" : ""}`;
+    } else if (contactOpen) {
+      const minutesLeft = Math.max(
+        1,
+        Math.ceil((current.cfg.windowOpenDelayMs - openForMs) / 60000),
+      );
+      reason = `window open — waiting ${minutesLeft} min before ${word} off`;
     } else if (!current.enabled) reason = "paused from the app";
     else if (away && !awayEco) reason = "away, nobody home";
     else if (powerOverride) reason = "power changed by hand, left alone";

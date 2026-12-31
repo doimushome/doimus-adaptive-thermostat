@@ -42,12 +42,15 @@ planning. No upstream code included.
   when set (otherwise **Room target**); heating uses **Room target**. Fan-only,
   dry and range/auto modes leave the setpoint alone. The mode is read from the
   unit's own `heating_mode`/`mode` state.
-- **Open-window pause (free cooling).** Any contact in the room reading open
-  turns the unit off: `heating_state: 0` for a TRV, or the AC's power key
-  (`on: false`, `heating_mode: 0`, …). The setpoint is left alone, so the
+- **Open-window pause (free cooling).** Any contact in the room reading open for
+  at least **Wait before reacting to an open window** (5 minutes by default) turns
+  the unit off: `heating_state: 0` for a TRV, or the AC's power key
+  (`on: false`, `heating_mode: 0`, …). Opening a window briefly does nothing; that
+  delay can be set to 0 to react at once. The setpoint is left alone, so the
   activity history never reads `5 °C → 20.5 °C`; the hub logs the transition as
   turned off / turned on. Closing the contact restores heating and the corrected
-  target — an AC is restored only if it was on before it was switched off.
+  target straight away — an AC is restored only if it was on before it was
+  switched off.
 - **Away with presence.** Turning the master switch off sends every TRV to
   Frost/Off and every AC to off, and keeps the room target untouched, so
   switching it back on resumes the same target. Turn on **Away when nobody is
@@ -109,14 +112,14 @@ is waiting.
 
 ### Fine-tuning
 
-Everything except the room target and the optional cooling target is under
-Advanced: correction limits, rounding step, check interval, override period,
-echo tolerance, setpoint deadband, minimum minutes between setpoint changes,
-mild-weather threshold and drop, pre-cooling target/threshold/window, the
-pre-cooling timezone, the pre-warm duration, the Away confirmation ask window
-and automatic-away hours, and **Send notifications** (on by default — push when
-an open window turns a thermostat off, when it closes again, and the Away
-confirmation ask).
+Everything except the room target, the optional cooling target and the
+open-window delay is under Advanced: correction limits, rounding step, check
+interval, override period, echo tolerance, setpoint deadband, minimum minutes
+between setpoint changes, mild-weather threshold and drop, pre-cooling
+target/threshold/window, the pre-cooling timezone, the pre-warm duration, the
+Away confirmation ask window and automatic-away hours, and **Send
+notifications** (on by default — push when an open window turns a thermostat off,
+when it closes again, and the Away confirmation ask).
 If a room is paired with the wrong sensor, fix its room assignment in the app.
 
 ## Limits

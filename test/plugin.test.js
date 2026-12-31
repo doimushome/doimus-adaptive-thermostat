@@ -30,9 +30,10 @@ const BASE = {
   interval_seconds: 60,
   override_minutes: 30,
   echo_tolerance_c: 0.25,
+  window_open_delay_minutes: 0,
 };
 
-const AUTO = { target_temperature_c: 22 };
+const AUTO = { target_temperature_c: 22, window_open_delay_minutes: 0 };
 
 // Fake hub API: every handler is a single slot with a real disposer, and
 // subscribing is answered immediately with the snapshot (as the hub does).
@@ -767,6 +768,105 @@ test("open contact pauses, closed contact restores the corrected target", () => 
   assert.strictEqual(h.status().state, "heating");
   assert.strictEqual(h.subtitle(), "Correcting 1 room to 22°C");
   plugin.stop();
+});
+
+describe("open-window debounce", () => {
+  const devices = () => [
+    trv({}, "Living room"),
+    room(21.5, "room-1", "Living room"),
+    contact(false, "window-1", "Living room"),
+  ];
+
+  test("waits the default 5 minutes before an open window turns heating off", () => {
+    const config = { target_temperature_c: 22 };
+    const h = harness(config, devices());
+    plugin.start(config, h.api);
+    let now = Date.now();
+    plugin.__setNow(() => now);
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.match(h.status().room_rows[0].detail, /window open — waiting 5 min before heating off/);
+
+    now += 4 * 60000 + 59000;
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.notifications.length, 0);
+
+    now += 1000;
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+    assert.deepStrictEqual(h.notifications.map((n) => n.body), [
+      "Living room: window open — heating off",
+    ]);
+    plugin.stop();
+  });
+
+  test("a brief window opening does nothing and sends no notification", () => {
+    const config = { ...BASE, window_open_delay_minutes: 5 };
+    const h = harness(config, devices());
+    plugin.start(config, h.api);
+    let now = Date.now();
+    plugin.__setNow(() => now);
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    now += 2 * 60000;
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    h.emit(event("window-1", { contact: false }));
+    now += 10 * 60000;
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.notifications.length, 0);
+    plugin.stop();
+  });
+
+  test("the open-window delay is configurable and closing restores at once", () => {
+    const config = { ...BASE, window_open_delay_minutes: 10 };
+    const h = harness(config, devices());
+    plugin.start(config, h.api);
+    let now = Date.now();
+    plugin.__setNow(() => now);
+    h.clearCommands();
+    h.emit(event("window-1", { contact: true }));
+    now += 9 * 60000;
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    now += 60000;
+    plugin.__tick();
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "heating_state", value: 0 },
+    ]);
+    h.emit(event("window-1", { contact: false }));
+    assert.deepStrictEqual(h.commandsTo("trv-1").at(-1), {
+      id: "trv-1", key: "heating_state", value: 1,
+    });
+    plugin.stop();
+  });
+
+  test("an open window turns off only the thermostat in its own room", () => {
+    const config = BASE;
+    const h = harness(config, [...twoRooms(), contact(false, "window-2", "Kitchen")]);
+    plugin.start(config, h.api);
+    h.clearCommands();
+    h.emit(event("window-2", { contact: true }));
+    assert.deepStrictEqual(h.commandsTo("trv-2"), [
+      { id: "trv-2", key: "heating_state", value: 0 },
+    ]);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.match(h.subtitle(), /1 window open, heating off/);
+    assert.strictEqual(h.status().room_rows.find((r) => r.room === "Living room").state, "Heat");
+    assert.strictEqual(h.status().room_rows.find((r) => r.room === "Kitchen").state, "Off");
+
+    h.emit(event("window-2", { contact: false }));
+    assert.deepStrictEqual(h.commandsTo("trv-2").at(-1), {
+      id: "trv-2", key: "heating_state", value: 1,
+    });
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    plugin.stop();
+  });
 });
 
 describe("safe commands", () => {

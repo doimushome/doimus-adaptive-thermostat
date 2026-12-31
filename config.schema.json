@@ -17,6 +17,14 @@
         "maximum": 35,
         "description": "Room target when an air conditioner is cooling. Leave empty to use Room target."
       },
+      "window_open_delay_minutes": {
+        "type": "integer",
+        "title": "Wait before reacting to an open window (minutes)",
+        "default": 5,
+        "minimum": 0,
+        "maximum": 120,
+        "description": "A window must stay open at least this long before the heating or cooling turns off, so briefly opening it does not over-react. Closing restores it immediately. 0 reacts at once."
+      },
       "follow_presence": {
         "type": "boolean",
         "title": "Away when nobody is home",
