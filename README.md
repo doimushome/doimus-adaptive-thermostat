@@ -20,16 +20,23 @@ planning. No upstream code included.
   and air conditioners without a power control are neither controlled nor used
   as room sensors. Device names are never used, and no device ids have to be
   typed in.
-- **External sensor correction.** A TRV or AC often measures the wrong spot, not
-  the room. The average difference between the room sensors and the unit is
-  applied to the setpoint, clamped and rounded. Room 21.5 °C, unit 20 °C, target
-  22 °C → unit target 20.5 °C.
-- **Battery-friendly smoothing.** Small corrections are held, not re-sent: once
-  a target is set, differences within **Setpoint deadband** (0.5 °C by default)
-  are ignored, and a unit gets at most one setpoint change per **Minimum minutes
-  between setpoint changes** (10 by default). Away, pre-warm, open windows and
-  moves of 2 °C or more still apply immediately. This keeps battery TRVs from
-  waking (and lighting their display) on every 0.5 °C correction.
+- **Room-driven setpoint.** A TRV or AC often measures the wrong spot, not the
+  room (a window valve can read 2 °C colder than the room sensor). The room
+  sensor decides whether the room is below or above the target: while it is
+  below, the unit's setpoint stays a lead above the unit's own reading (at
+  least the room target) so its valve keeps heating; once the room reaches the
+  target, the setpoint drops below the unit's reading so the valve closes.
+  Cooling air conditioners are mirrored. A colder unit reading never pulls the
+  setpoint below the room target while heating, so the room reaches the
+  requested temperature.
+- **Battery-friendly smoothing.** The room must leave a small band around the
+  target — **Setpoint deadband** (0.5 °C by default, ±0.25 °C) — before heating
+  or cooling flips, so a 0.1 °C reading jiggle does not toggle the valve. Small
+  setpoint differences are held and a unit gets at most one setpoint change
+  per **Minimum minutes between setpoint changes** (10 by default). Away,
+  pre-warm, open windows and moves of 2 °C or more still apply immediately.
+  This keeps battery TRVs from waking (and lighting their display) on every
+  small correction.
 - **Winter: mild-weather heating.** When the outside temperature is at least
   **Mild weather above** (15 °C), the heating target drops by **Mild-weather
   heating drop** (2 °C). Cold weather keeps the normal target.
@@ -65,11 +72,9 @@ planning. No upstream code included.
   window instead. **Away mode** picks what
   Away does: **Eco** (the default) holds the Away targets — 16 °C for heating,
   28 °C for cooling ACs — instead of turning off, while **Off** sends every unit
-  to Frost/Off and keeps the Room target. In Eco the sensor correction may only
-  move a setpoint toward energy saving: a TRV never goes above the Away heating
-  target and a cooling AC never goes below the Away cooling target, and the
-  correction moves at most 1 °C past the Away target so a poor sensor offset
-  cannot leave a room well below it. Weather
+  to Frost/Off and keeps the Room target. In Eco a TRV is never asked above the
+  Away heating target and a cooling AC is never asked below the Away cooling
+  target. Weather
   planning is skipped while Away. Away is ignored while no presence sensor feeds
   the aggregate, so a home without presence sensors never gets stuck in Away.
 - **Pre-warm now.** The plugin's **Pre-warm now** action (a button on the
@@ -84,14 +89,15 @@ planning. No upstream code included.
   change.
 - Writes `target_temp` and each device's own power/mode key, only on devices
   declaring them. The card separates the **room target** you asked for from the
-  **setpoint** sent to each unit; they differ when a sensor offset is applied.
+  **setpoint** sent to each unit; they differ by the lead or close offset the
+  plugin applies to the unit's own reading.
 - One virtual thermostat: a master on/off switch, a plain-language Status row
   (`Away — valves off, 21°C target kept`), Outside and Forecast high rows, a
   subtitle (`Correcting 3 rooms to 21°C`) and a published `room_rows` array. The
   app renders it as four aligned columns — room, current temperature, setpoint
-  and state (`Heat`, `Cool`, `Off`, `Eco`, `Manual`, `Wait`) — and reveals the
-  valve name, its own reading, the sensor offset and a short `reason` when a
-  row is tapped.
+  and state (`Heat`, `Cool`, `Idle`, `Off`, `Eco`, `Manual`, `Wait`) — and
+  reveals the valve name, its own reading, the sensor offset and a short
+  `reason` when a row is tapped.
 
 ## Setup
 
@@ -144,7 +150,8 @@ If a room is paired with the wrong sensor, fix its room assignment in the app.
 - Adding a new thermostat, sensor, air conditioner or contact needs a plugin
   restart (or a config save) to refresh the device snapshot; live events then
   keep the known rooms current.
-- No TPI, PID or MPC: the correction is a fixed, clamped offset. No schedules.
+- No TPI, PID or MPC: heating/cooling is a room-sensor demand with a small
+  deadband, and the unit's own setpoint does the modulation. No schedules.
 - Pausing uses the TRV's own Frost/Off mode or the AC's power key; it does not
   use a proprietary "window open" mode if a unit has one.
 - The Away confirmation push is best-effort, and its action button is a one-time

@@ -135,7 +135,7 @@
         "minimum": 0,
         "maximum": 2,
         "advanced": true,
-        "description": "Ignore small setpoint differences once a target is set. Absorbs 0.5 °C jitter without waking a battery valve; 0 reacts to every step."
+        "description": "The room must leave this band around the target (± half) before heating or cooling switches, and small setpoint differences are held. Absorbs 0.5 °C jitter without waking a battery valve; 0 reacts to every step."
       },
       "min_setpoint_interval_minutes": {
         "type": "integer",

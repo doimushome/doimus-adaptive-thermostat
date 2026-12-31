@@ -19,9 +19,6 @@ const POWER_KEY = "heating_state";
 const AC_TYPE = "air_conditioner";
 const AC_MIN_TEMP = 16;
 const AC_MAX_TEMP = 32;
-// In Away eco the sensor offset may move a setpoint at most this far past the
-// Away target, so a poor offset cannot leave a room well below the target.
-const AWAY_ECO_OFFSET_LIMIT = 1;
 
 // Only `on` is writable: everything else on the status card is a readout.
 // metadata.ui rows of type "value" are read-only and need no capability.
@@ -416,6 +413,7 @@ function buildGroups(current) {
       acRestore: previous ? previous.acRestore : null,
       windowOpen: previous && previous.info ? previous.info.windowOpen : false,
       windowOpenSince: previous ? previous.windowOpenSince || 0 : 0,
+      demand: previous ? previous.demand : null,
       info: null,
     };
   });
@@ -471,26 +469,68 @@ function baseTargetFor(current, cooling, weather, awayEco) {
   return { target: comfortHeat, reason: "" };
 }
 
-// The room sensor is the source of truth. If it is warmer than the TRV thinks,
-// the TRV's setpoint must come down by the same amount: the valve switches off
-// earlier in its own frame of reference, but the room lands on the target.
+// The room sensor is the source of truth. While the room is still below the
+// target the unit's setpoint stays a lead above the unit's own reading so its
+// valve keeps calling for heat; once the room is satisfied the setpoint goes
+// below that reading so the valve closes. The room sensor, not the unit's
+// sometimes-cold window or radiator sensor, decides which side the room is on.
+// A cooling AC is mirrored: while the room is too warm its setpoint stays a
+// lead below its reading, and rises above it once the room is satisfied.
+const OPEN_VALVE_LEAD = 1;
+const CLOSED_VALVE_DROP = 0.5;
+
+function snapToStep(value, step, roundUp) {
+  const steps = value / step;
+  const eps = 1e-9;
+  const rounded = roundUp ? Math.ceil(steps - eps) : Math.floor(steps + eps);
+  return Math.round(rounded * step * 100) / 100;
+}
+
+// While calling, rounding goes in the direction that keeps the lead (up for
+// heating, down for cooling) so a step cannot round the setpoint back below
+// the unit's reading; when satisfied it rounds the other way so the unit can
+// stop.
 function compute(current, device, deviceTemp, roomTemp, baseTarget = current.cfg.target,
-  minDefault = 5, maxDefault = 35) {
+  minDefault = 5, maxDefault = 35, cooling = false, calling = false) {
   const cfg = current.cfg;
-  const correction = deviceTemp == null
-    ? 0
-    : clamp(roomTemp - deviceTemp, cfg.minCorrection, cfg.maxCorrection);
-  const snapped = Math.round((baseTarget - correction) / cfg.step) * cfg.step;
   const values = (device && device.values) || {};
   const low = temperature(values.min_target_temp);
   const high = temperature(values.max_target_temp);
-  const target = Math.round(clamp(
-    snapped,
-    Math.max(minDefault, low === null ? minDefault : low),
-    Math.min(maxDefault, high === null ? maxDefault : high),
-  ) * 100) / 100;
-  // Report the correction actually applied after step rounding.
-  return { correction: Math.round((baseTarget - target) * 100) / 100, target };
+  let wanted;
+  if (deviceTemp == null) {
+    wanted = baseTarget;
+  } else if (calling) {
+    if (cooling) {
+      wanted = Math.min(baseTarget, deviceTemp - Math.max(roomTemp - baseTarget, OPEN_VALVE_LEAD));
+    } else {
+      wanted = Math.max(baseTarget, deviceTemp + Math.max(baseTarget - roomTemp, OPEN_VALVE_LEAD));
+    }
+  } else {
+    wanted = cooling ? deviceTemp + CLOSED_VALVE_DROP : deviceTemp - CLOSED_VALVE_DROP;
+  }
+  const roundUp = cooling ? !calling : calling;
+  const snapped = snapToStep(wanted, cfg.step, roundUp);
+  let lowBound = Math.max(minDefault, low === null ? minDefault : low);
+  let highBound = Math.min(maxDefault, high === null ? maxDefault : high);
+  if (calling) {
+    // While calling, the correction may not take the setpoint more than the
+    // configured limit away from the room target.
+    lowBound = Math.max(lowBound, baseTarget - cfg.maxCorrection);
+    highBound = Math.min(highBound, baseTarget - cfg.minCorrection);
+  }
+  const gridLow = snapToStep(lowBound, cfg.step, true);
+  const gridHigh = snapToStep(highBound, cfg.step, false);
+  let target;
+  if (gridLow <= gridHigh) {
+    target = clamp(snapped, gridLow, gridHigh);
+  } else {
+    target = clamp(snapped, lowBound, highBound);
+  }
+  target = Math.round(target * 100) / 100;
+  // Report the correction actually applied after step rounding; an idle
+  // setpoint just below the unit's reading is not a correction.
+  const correction = calling ? Math.round((baseTarget - target) * 100) / 100 : 0;
+  return { correction, target };
 }
 
 function formatTemp(value) {
@@ -581,20 +621,35 @@ function summaryFor(current) {
     const baseTarget = base.target;
     let minDefault = isAc ? AC_MIN_TEMP : 5;
     let maxDefault = isAc ? AC_MAX_TEMP : 35;
-    // Away eco only saves energy: the sensor correction may lower the heating
-    // setpoint or raise the cooling one, never cross the Away target and never
-    // move more than AWAY_ECO_OFFSET_LIMIT past it.
+    // Away eco only saves energy: a TRV is never asked above the Away heating
+    // target and a cooling AC is never asked below the Away cooling target.
     if (awayEco) {
+      if (cooling) minDefault = baseTarget;
+      else maxDefault = baseTarget;
+    }
+    // Hysteresis on the room sensor: the room must cross a small band around
+    // the target before the demand flips, so a 0.1 °C reading jiggle does not
+    // toggle the unit's valve.
+    const halfBand = current.cfg.deadband / 2;
+    let demand = group.demand;
+    if (roomTemp !== null) {
       if (cooling) {
-        minDefault = baseTarget;
-        maxDefault = Math.min(maxDefault, baseTarget + AWAY_ECO_OFFSET_LIMIT);
+        if (roomTemp > baseTarget + halfBand) demand = true;
+        else if (roomTemp <= baseTarget - halfBand) demand = false;
       } else {
-        maxDefault = baseTarget;
-        minDefault = Math.max(minDefault, baseTarget - AWAY_ECO_OFFSET_LIMIT);
+        if (roomTemp < baseTarget - halfBand) demand = true;
+        else if (roomTemp >= baseTarget + halfBand) demand = false;
       }
+      if (demand == null) demand = cooling ? roomTemp > baseTarget : roomTemp < baseTarget;
+    }
+    const calling = Boolean(demand);
+    if (group.demand !== demand) {
+      group.demand = demand;
+      group.lastWriteAt = 0;
     }
     const computed = available
-      ? compute(current, device, deviceTemp, roomTemp, baseTarget, minDefault, maxDefault)
+      ? compute(current, device, deviceTemp, roomTemp, baseTarget, minDefault, maxDefault,
+        cooling, calling)
       : null;
     if (enabled && !awayEco) {
       summary.plannedTargets.push(baseTarget);
@@ -734,7 +789,7 @@ function summaryFor(current) {
       : overridden ? "Manual"
       : skipSetpoint ? "Paused"
       : awayEco ? "Eco"
-      : cooling ? "Cool" : "Heat";
+      : calling ? (cooling ? "Cool" : "Heat") : "Idle";
     let detail = `${group.room} · ${deviceName}: room ${formatTemp(roomTemp)}°C`;
     let reason = "";
     if (!available) reason = `waiting (${group.note || "no temperature reading"})`;
@@ -761,11 +816,11 @@ function summaryFor(current) {
       const readingWord = isAc ? "unit" : "valve";
       const shownSet = effectiveSet === null ? computed.target : effectiveSet;
       detail += `, ${readingWord} reads ${formatTemp(deviceTemp)}°C → set to ${formatTemp(shownSet)}°C`;
-      if (Math.abs(computed.correction) > 0.01) {
+      if (calling && Math.abs(computed.correction) > 0.01) {
         detail += ` (sensor offset ${formatTemp(computed.correction)}°C from the room target)`;
       }
       reason = [base.reason, prewarm && "pre-warming for home", awayEco && "eco, nobody home",
-        summary.awayPending && "awaiting confirmation"]
+        summary.awayPending && "awaiting confirmation", !calling && "room at target"]
         .filter(Boolean)
         .join(" — ");
       if (reason) detail += ` — ${reason}`;
@@ -779,7 +834,7 @@ function summaryFor(current) {
       state: roomState,
       valve: deviceName,
       reading: formatTemp(deviceTemp),
-      offset: computed ? formatTemp(computed.correction) : "—",
+      offset: computed && calling ? formatTemp(computed.correction) : "—",
       detail,
       reason: reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "",
     });

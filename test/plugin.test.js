@@ -290,7 +290,7 @@ describe("virtual coordinator", () => {
     const h = boot();
     const rows = () => h.status().room_rows;
     assert.strictEqual(rows()[0].state, "Heat");
-    assert.strictEqual(rows()[0].set, "20.5");
+    assert.strictEqual(rows()[0].set, "22");
 
     h.clearCommands();
     h.emit(event("window-1", { contact: true }));
@@ -304,7 +304,7 @@ describe("virtual coordinator", () => {
     h.emit(event("window-1", { contact: false }));
     assert.deepStrictEqual(h.commandsTo("trv-1").map((c) => c.key), ["heating_state", "heating_state"]);
     assert.strictEqual(rows()[0].state, "Heat");
-    assert.strictEqual(rows()[0].set, "20.5");
+    assert.strictEqual(rows()[0].set, "22");
     plugin.stop();
   });
 
@@ -312,7 +312,7 @@ describe("virtual coordinator", () => {
     const h = boot();
     plugin.setConfig({ ...BASE, target_temperature_c: 23 });
     assert.strictEqual(h.subscribeCount, 2);
-    assert.strictEqual(h.commandsTo("trv-1").pop().value, 21.5); // 23 - 1.5
+    assert.strictEqual(h.commandsTo("trv-1").pop().value, 23);
     assert.strictEqual(h.status().target_temp, 23);
     plugin.stop();
   });
@@ -463,11 +463,11 @@ describe("hub-room grouping", () => {
     plugin.start(AUTO, h.api);
     assert.strictEqual(plugin.__status().groups, 2);
     assert.deepStrictEqual(plugin.__status().rooms, ["Kitchen", "Living room"]);
-    assert.deepStrictEqual(h.commandsTo("trv-1"), [{ id: "trv-1", key: "target_temp", value: 20.5 }]);
-    assert.deepStrictEqual(h.commandsTo("trv-2"), [{ id: "trv-2", key: "target_temp", value: 20.5 }]);
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [{ id: "trv-1", key: "target_temp", value: 22 }]);
+    assert.deepStrictEqual(h.commandsTo("trv-2"), [{ id: "trv-2", key: "target_temp", value: 22 }]);
     assert.strictEqual(h.status().rooms, "Kitchen, Living room");
     assert.strictEqual(h.subtitle(), "Correcting 2 rooms to 22°C");
-    assert.match(h.status().details, /Living room · Radiator TRV: room 21.5°C, valve reads 20°C → set to 20.5°C/);
+    assert.match(h.status().details, /Living room · Radiator TRV: room 21.5°C, valve reads 20°C → set to 22°C/);
     plugin.stop();
   });
 
@@ -552,8 +552,8 @@ describe("hub rooms are the only source of grouping", () => {
     ]);
     plugin.start(AUTO, h.api);
     assert.deepStrictEqual(plugin.__status().rooms, ["Salotto"]);
-    assert.strictEqual(h.commandsTo("trv-1").pop().value, 20.5);
-    assert.match(h.status().details, /Salotto · Radiator TRV: room 20.5°C, valve reads 19°C → set to 20.5°C/);
+    assert.strictEqual(h.commandsTo("trv-1").pop().value, 22);
+    assert.match(h.status().details, /Salotto · Radiator TRV: room 20.5°C, valve reads 19°C → set to 22°C/);
     plugin.stop();
   });
 
@@ -567,22 +567,22 @@ describe("hub rooms are the only source of grouping", () => {
     const h = harness(AUTO, devices);
     plugin.start(AUTO, h.api);
     assert.deepStrictEqual(plugin.__status().rooms, ["Kitchen", "Living room"]);
-    assert.strictEqual(h.commandsTo("trv-1").pop().value, 20.5);
+    assert.strictEqual(h.commandsTo("trv-1").pop().value, 22);
     assert.strictEqual(h.commandsTo("trv-2").pop().value, 23);
     plugin.stop();
   });
 });
 
 describe("external sensor correction", () => {
-  test("room warmer than TRV: lower the TRV setpoint by the measured offset", () => {
+  test("room below target with a colder TRV keeps the room target as the setpoint", () => {
     const h = boot();
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 20.5 },
+      { id: "trv-1", key: "target_temp", value: 22 },
     ]);
     const status = h.status();
     assert.strictEqual(status.temperature, 21.5);
     assert.strictEqual(status.target_temp, 22);
-    assert.strictEqual(status.correction, 1.5);
+    assert.strictEqual(status.correction, 0);
     assert.strictEqual(status.state, "heating");
 
     h.clearCommands();
@@ -591,22 +591,137 @@ describe("external sensor correction", () => {
     plugin.stop();
   });
 
+  test("a cold valve reading never pulls the setpoint below the room target while heating", () => {
+    const cfg = { ...BASE, target_temperature_c: 19.5 };
+    const h = boot(cfg, [
+      trv({ temperature: 16.9, target_temp: 17.5 }, "Children"),
+      room(18.7, "room-1", "Children"),
+      contact(false, "window-1", "Children"),
+    ]);
+    assert.deepStrictEqual(h.commandsTo("trv-1").at(-1), {
+      id: "trv-1", key: "target_temp", value: 19.5,
+    });
+    const row = h.status().room_rows[0];
+    assert.strictEqual(row.state, "Heat");
+    assert.strictEqual(row.offset, "0");
+    assert.match(row.detail, /room 18\.7°C, valve reads 16\.9°C → set to 19\.5°C/);
+    assert.doesNotMatch(row.detail, /sensor offset/);
+    plugin.stop();
+  });
+
+  test("room reaching the target closes the valve, with hysteresis before heating again", () => {
+    const cfg = { ...BASE, target_temperature_c: 19.5 };
+    const h = boot(cfg, [
+      trv({ temperature: 16.9, target_temp: 19.5 }, "Children"),
+      room(18.7, "room-1", "Children"),
+      contact(false, "window-1", "Children"),
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
+
+    h.clearCommands();
+    h.emit(event("room-1", { temperature: 19.6 })); // still inside the band
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
+
+    h.emit(event("room-1", { temperature: 19.8 })); // above the band: stop
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 16 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Idle");
+    assert.strictEqual(h.status().room_rows[0].offset, "—");
+    assert.match(h.status().room_rows[0].reason, /room at target/i);
+
+    h.clearCommands();
+    h.emit(event("room-1", { temperature: 19.4 })); // still inside the band: stay idle
+    assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().room_rows[0].state, "Idle");
+
+    h.emit(event("room-1", { temperature: 19.2 })); // below the band: heat again
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 19.5 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
+    plugin.stop();
+  });
+
+  test("an idle setpoint tracks the valve's reading down so it cannot re-open itself", () => {
+    const cfg = { ...BASE, target_temperature_c: 19.5 };
+    const h = boot(cfg, [
+      trv({ temperature: 16.9, target_temp: 19.5 }, "Children"),
+      room(19.8, "room-1", "Children"),
+      contact(false, "window-1", "Children"),
+    ]);
+    assert.deepStrictEqual(h.commandsTo("trv-1").at(-1), {
+      id: "trv-1", key: "target_temp", value: 16,
+    });
+    h.clearCommands();
+    plugin.__setNow(() => Date.now() + 11 * 60 * 1000);
+    h.emit(event("trv-1", { temperature: 15.4 })); // valve cools while idle
+    assert.deepStrictEqual(h.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 14.5 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Idle");
+    plugin.stop();
+  });
+
+  test("cooling away from a warm unit reading never raises the setpoint above the cooling target", () => {
+    const cfg = { ...BASE, target_temperature_c: 22, cooling_target_c: 24 };
+    const h = harness(cfg, [
+      daikinAc({ temperature: 28, target_temp: 23 }),
+      room(26.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(cfg, h.api);
+    assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
+      { id: "daikin-ac", key: "target_temp", value: 24 },
+    ]);
+    assert.strictEqual(h.status().room_rows[0].state, "Cool");
+    plugin.stop();
+  });
+
+  test("setpoint rounding keeps the lead while calling and closes when satisfied", () => {
+    const cfg = { ...BASE, target_temperature_c: 22 };
+    const heating = harness(cfg, [
+      trv({ temperature: 21.2, target_temp: 21 }, "Living room"),
+      room(21.5, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(cfg, heating.api);
+    // Calling: 21.2 + 1 = 22.2 rounds UP to 22.5, not down to 22.0
+    assert.deepStrictEqual(heating.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 22.5 },
+    ]);
+    plugin.stop();
+
+    const idle = harness(cfg, [
+      trv({ temperature: 20.2, target_temp: 21 }, "Living room"),
+      room(22.8, "room-1", "Living room"),
+      contact(false, "window-1", "Living room"),
+    ]);
+    plugin.start(cfg, idle.api);
+    // Satisfied: 20.2 - 0.5 = 19.7 rounds DOWN to 19.5
+    assert.deepStrictEqual(idle.commandsTo("trv-1"), [
+      { id: "trv-1", key: "target_temp", value: 19.5 },
+    ]);
+    plugin.stop();
+  });
+
   test("a fresh group does not rewrite a target the mirror already holds", () => {
     const h = boot(undefined, [
-      trv({ target_temp: 20.5 }, "Living room"),
+      trv({ target_temp: 22 }, "Living room"),
       room(21.5, "room-1", "Living room"),
       contact(false, "window-1", "Living room"),
     ]);
     assert.deepStrictEqual(h.commandsTo("trv-1"), []);
     plugin.__tick();
     assert.deepStrictEqual(h.commandsTo("trv-1"), []);
-    assert.strictEqual(h.status().correction, 1.5);
+    assert.strictEqual(h.status().correction, 0);
     plugin.stop();
   });
 
   test("a stale snapshot echo does not re-issue a command already in effect", () => {
     const h = boot();
-    assert.strictEqual(h.commandsTo("trv-1").pop().value, 20.5);
+    assert.strictEqual(h.commandsTo("trv-1").pop().value, 22);
     h.clearCommands();
     h.handlers.snapshot([
       trv({ target_temp: 21 }, "Living room"),
@@ -632,8 +747,8 @@ describe("external sensor correction", () => {
       room(26, "room-1", "Living room"),
       contact(false, "window-1", "Living room"),
     ]);
-    assert.strictEqual(h2.commandsTo("trv-1")[0].value, 21); // 22 - 1 rounded to 0.5
-    assert.strictEqual(h2.status().correction, 1);
+    assert.strictEqual(h2.commandsTo("trv-1")[0].value, 19.5);
+    assert.strictEqual(h2.status().correction, 0);
     plugin.stop();
   });
 
@@ -673,12 +788,12 @@ describe("battery-friendly smoothing", () => {
     assert.strictEqual(h.commandsTo("trv-1").length, 1);
     h.clearCommands();
     plugin.__setNow(() => Date.now() + 11 * 60 * 1000);
-    // room 22.0, valve 20 -> offset 2.0 -> wanted 20.0, 0.5 from the held 20.5
+    // room 22.0 stays inside the deadband around the 22 target: no flip
     h.emit(event("room-1", { temperature: 22 }));
     assert.deepStrictEqual(h.commandsTo("trv-1"), []);
-    assert.strictEqual(h.status().room_rows[0].set, "20.5");
+    assert.strictEqual(h.status().room_rows[0].set, "22");
 
-    // room 22.5 -> offset 2.5 -> wanted 19.5, 1.0 away: now it moves
+    // room 22.5 crosses the deadband: the valve is asked to close
     h.emit(event("room-1", { temperature: 22.5 }));
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "target_temp", value: 19.5 },
@@ -691,14 +806,15 @@ describe("battery-friendly smoothing", () => {
     const h = boot();
     h.clearCommands();
     plugin.__setNow(() => Date.now());
-    h.emit(event("room-1", { temperature: 22.5 })); // wanted 19.5, 1.0 away
+    // A warmer valve reading asks for a higher lead while still calling for heat
+    h.emit(event("trv-1", { temperature: 22 })); // wanted 23, 1.0 away from 22
     assert.deepStrictEqual(h.commandsTo("trv-1"), []);
-    assert.strictEqual(h.status().room_rows[0].set, "20.5");
+    assert.strictEqual(h.status().room_rows[0].set, "22");
 
     plugin.__setNow(() => Date.now() + 11 * 60 * 1000);
     plugin.__tick();
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 19.5 },
+      { id: "trv-1", key: "target_temp", value: 23 },
     ]);
     plugin.stop();
   });
@@ -712,9 +828,9 @@ describe("battery-friendly smoothing", () => {
     ]);
     h.clearCommands();
     plugin.__setNow(() => Date.now());
-    h.emit(event("room-1", { temperature: 25.5 })); // offset 5.0 -> wanted 17
+    h.emit(event("trv-1", { temperature: 26 })); // lead 1 above 26, capped 3 above target
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 17 },
+      { id: "trv-1", key: "target_temp", value: 25 },
     ]);
     plugin.stop();
   });
@@ -733,13 +849,13 @@ describe("battery-friendly smoothing", () => {
     h.clearCommands();
     await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
 
     h.clearCommands();
     h.emit(event("people-at-home", { people_home: 1 }));
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 20.5 },
+      { id: "trv-1", key: "target_temp", value: 22 },
     ]);
     plugin.stop();
   });
@@ -748,9 +864,9 @@ describe("battery-friendly smoothing", () => {
     const h = boot({ ...BASE, setpoint_deadband_c: 0, min_setpoint_interval_minutes: 0 });
     plugin.__setNow(() => Date.now());
     h.clearCommands();
-    h.emit(event("room-1", { temperature: 22 })); // wanted 20.0, 0.5 away
+    h.emit(event("room-1", { temperature: 22 })); // at target with no band: close
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 20 },
+      { id: "trv-1", key: "target_temp", value: 19.5 },
     ]);
     plugin.stop();
   });
@@ -920,7 +1036,7 @@ describe("safe commands", () => {
     const h = harness(config, twoRooms());
     plugin.start(config, h.api);
     plugin.__setNow(() => new Date(now));
-    assert.strictEqual(h.commandsTo("trv-1")[0].value, 20.5);
+    assert.strictEqual(h.commandsTo("trv-1")[0].value, 22);
 
     // Hardware rounding of our own command: not a manual override.
     h.emit(event("trv-1", { target_temp: 20.6 }));
@@ -942,7 +1058,7 @@ describe("safe commands", () => {
     now += 31 * 60000;
     plugin.__tick();
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 20.5 },
+      { id: "trv-1", key: "target_temp", value: 22 },
     ]);
     plugin.stop();
   });
@@ -953,7 +1069,7 @@ describe("safe commands", () => {
     const result = await h.action("testConfig");
     assert.strictEqual(result.ok, true);
     assert.match(result.message, /2 rooms ready/);
-    assert.match(result.message, /correction 1.5°C, TRV target 20.5°C/);
+    assert.match(result.message, /correction 0°C, TRV target 22°C/);
     plugin.stop();
   });
 
@@ -1278,28 +1394,27 @@ describe("away with presence", () => {
     h.clearCommands();
     await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     assert.strictEqual(h.status().state, "heating");
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
     assert.strictEqual(h.subtitle(), "Eco — nobody home, holding 16°C");
     assert.strictEqual(h.status().target_temp, 16);
     assert.strictEqual(h.status().room_rows[0].state, "Eco");
-    assert.strictEqual(h.status().room_rows[0].set, "15");
-    assert.match(h.status().room_rows[0].detail, /set to 15°C.*eco, nobody home/);
-    assert.strictEqual(h.status().room_rows[0].reason, "Eco, nobody home");
-
+    assert.strictEqual(h.status().room_rows[0].set, "16");
+    assert.match(h.status().room_rows[0].detail, /set to 16°C.*eco, nobody home/);
+    assert.strictEqual(h.status().room_rows[0].reason, "Eco, nobody home — room at target");
     h.clearCommands();
     h.emit(event("people-at-home", { people_home: 1 }));
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 20.5 },
+      { id: "trv-1", key: "target_temp", value: 22 },
     ]);
     assert.strictEqual(h.status().state, "heating");
     assert.strictEqual(h.status().room_rows[0].state, "Heat");
     plugin.stop();
   });
 
-  test("eco mode caps how far the sensor offset pulls a TRV below the Away target", async () => {
+  test("eco mode holds a cold TRV at the Away target while its room is below it", async () => {
     const cfg = { ...BASE, follow_presence: true, away_temperature_c: 17 };
     const h = harness(cfg, [
       trv({ temperature: 14.4 }, "Bedroom"),
@@ -1312,15 +1427,15 @@ describe("away with presence", () => {
     h.clearCommands();
     await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 16 },
+      { id: "trv-1", key: "target_temp", value: 17 },
     ]);
-    assert.strictEqual(h.status().room_rows[0].set, "16");
-    assert.strictEqual(h.status().room_rows[0].offset, "1");
-    assert.match(h.status().room_rows[0].detail, /set to 16°C \(sensor offset 1°C from the room target\)/);
+    assert.strictEqual(h.status().room_rows[0].set, "17");
+    assert.strictEqual(h.status().room_rows[0].offset, "0");
+    assert.match(h.status().room_rows[0].detail, /set to 17°C — eco, nobody home/);
     plugin.stop();
   });
 
-  test("eco mode caps how far the sensor offset raises a cooling AC above the Away target", async () => {
+  test("eco mode stops a cooling AC that reads above the Away target", async () => {
     const cfg = { ...BASE, follow_presence: true, away_cooling_target_c: 28 };
     const h = harness(cfg, [
       onectaAc({ temperature: 31 }, "Living room"),
@@ -1333,9 +1448,9 @@ describe("away with presence", () => {
     h.clearCommands();
     await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("onecta-ac"), [
-      { id: "onecta-ac", key: "target_temp", value: 29 },
+      { id: "onecta-ac", key: "target_temp", value: 31.5 },
     ]);
-    assert.strictEqual(h.status().room_rows[0].set, "29");
+    assert.strictEqual(h.status().room_rows[0].set, "31.5");
     plugin.stop();
   });
 
@@ -1355,7 +1470,7 @@ describe("away with presence", () => {
       { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     assert.strictEqual(h.status().room_rows[0].set, "16");
-    assert.strictEqual(h.status().room_rows[0].offset, "0");
+    assert.strictEqual(h.status().room_rows[0].offset, "—");
     assert.match(h.status().room_rows[0].detail, /set to 16°C — eco, nobody home/);
     plugin.stop();
   });
@@ -1472,7 +1587,7 @@ describe("away confirmation", () => {
     const result = await h.action("adaptive.away.confirm");
     assert.strictEqual(result.ok, true);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
     plugin.stop();
@@ -1489,7 +1604,7 @@ describe("away confirmation", () => {
     plugin.__setNow(() => NOW + 12 * HOUR);
     plugin.__tick();
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
     plugin.stop();
@@ -1544,7 +1659,7 @@ describe("away confirmation", () => {
     plugin.__tick();
     assert.strictEqual(h.notifications.length, 0);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     plugin.stop();
   });
@@ -1581,7 +1696,7 @@ describe("away confirmation", () => {
     h2.clearCommands();
     plugin.__tick();
     assert.deepStrictEqual(h2.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     plugin.stop();
   });
@@ -1622,7 +1737,7 @@ describe("pre-warm", () => {
   test("pre-warm holds the comfort target while away, then returns to Away eco", async () => {
     const h = await startAway();
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
 
@@ -1631,7 +1746,7 @@ describe("pre-warm", () => {
     assert.strictEqual(result.ok, true);
     assert.match(result.message, /Pre-warming/);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 20.5 },
+      { id: "trv-1", key: "target_temp", value: 22 },
     ]);
     assert.strictEqual(h.status().status_text, "Pre-warming — nobody home, holding 22°C");
     assert.strictEqual(h.subtitle(), "Pre-warming — nobody home, holding 22°C");
@@ -1646,7 +1761,7 @@ describe("pre-warm", () => {
     h.clearCommands();
     plugin.__tick();
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
     plugin.stop();
@@ -1659,7 +1774,7 @@ describe("pre-warm", () => {
     h.clearCommands();
     await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
     plugin.stop();
@@ -1714,7 +1829,7 @@ describe("weather planning", () => {
     ]);
     plugin.start(BASE, h.api);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 18.5 },
+      { id: "trv-1", key: "target_temp", value: 19.5 },
     ]);
     const status = h.status();
     assert.strictEqual(status.status_text, "Heating to 20°C — mild outside (16°C)");
@@ -1725,9 +1840,9 @@ describe("weather planning", () => {
     assert.match(status.details, /^Weather: 16°C now, high 20°C, low 20°C\./);
     assert.match(
       status.room_rows[0].detail,
-      /room 21\.5°C, valve reads 20°C → set to 18\.5°C \(sensor offset 1\.5°C from the room target\) — mild outside \(16°C\)/,
+      /room 21\.5°C, valve reads 20°C → set to 19\.5°C — mild outside \(16°C\) — room at target/,
     );
-    assert.strictEqual(status.room_rows[0].reason, "Mild outside (16°C)");
+    assert.strictEqual(status.room_rows[0].reason, "Mild outside (16°C) — room at target");
     plugin.stop();
   });
 
@@ -1741,7 +1856,7 @@ describe("weather planning", () => {
     ]);
     plugin.start(BASE, h.api);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 20.5 },
+      { id: "trv-1", key: "target_temp", value: 22 },
     ]);
     assert.strictEqual(h.status().status_text, "Heating to 22°C — heating target (5°C outside)");
     plugin.stop();
@@ -1758,7 +1873,7 @@ describe("weather planning", () => {
     plugin.start(BASE, h.api);
     assert.strictEqual(h.status().temperature, 21.5);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 18.5 },
+      { id: "trv-1", key: "target_temp", value: 19.5 },
     ]);
     plugin.stop();
   });
@@ -1772,11 +1887,11 @@ describe("weather planning", () => {
       contact(false, "window-1", "Living room"),
     ]);
     plugin.start(BASE, h.api);
-    assert.strictEqual(h.commandsTo("trv-1").at(-1).value, 20.5);
+    assert.strictEqual(h.commandsTo("trv-1").at(-1).value, 22);
     h.clearCommands();
     h.emit(event("weather-core", { temperature: 16 }));
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 18.5 },
+      { id: "trv-1", key: "target_temp", value: 19.5 },
     ]);
     assert.strictEqual(h.status().status_text, "Heating to 20°C — mild outside (16°C)");
     plugin.stop();
@@ -1834,13 +1949,13 @@ describe("weather planning", () => {
     const h = harness(cfg, [
       weather(22),
       forecast(24),
-      daikinAc(),
+      daikinAc({ target_temp: 23 }),
       room(26.5, "room-1", "Living room"),
       contact(false, "window-1", "Living room"),
     ]);
     plugin.start(cfg, h.api);
     assert.deepStrictEqual(h.commandsTo("daikin-ac"), [
-      { id: "daikin-ac", key: "target_temp", value: 24.5 },
+      { id: "daikin-ac", key: "target_temp", value: 24 },
     ]);
     assert.strictEqual(h.status().status_text, "Cooling to 26°C — mild forecast (max 24°C)");
     plugin.stop();
@@ -1858,19 +1973,19 @@ describe("weather planning", () => {
       presenceFeeder(true),
     ]);
     plugin.start(cfg, h.api);
-    assert.strictEqual(h.commandsTo("trv-1").at(-1).value, 18.5);
+    assert.strictEqual(h.commandsTo("trv-1").at(-1).value, 19.5);
 
     h.clearCommands();
     await enterAway(h);
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 15 },
+      { id: "trv-1", key: "target_temp", value: 16 },
     ]);
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
 
     h.clearCommands();
     h.emit(event("people-at-home", { people_home: 1 }));
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
-      { id: "trv-1", key: "target_temp", value: 18.5 },
+      { id: "trv-1", key: "target_temp", value: 19.5 },
     ]);
     assert.strictEqual(h.status().status_text, "Heating to 20°C — mild outside (16°C)");
     plugin.stop();
@@ -1901,7 +2016,7 @@ describe("weather planning", () => {
     plugin.start(BASE, h.api);
     const result = await h.action("testConfig");
     assert.strictEqual(result.ok, true);
-    assert.match(result.message, /correction 1\.5°C, TRV target 18\.5°C/);
+    assert.match(result.message, /correction 0°C, TRV target 19\.5°C/);
     plugin.stop();
   });
 });
