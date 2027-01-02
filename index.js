@@ -154,6 +154,8 @@ function readConfig(raw) {
     minCorrection: Math.min(lo, hi),
     maxCorrection: Math.max(lo, hi),
     step: step > 0 ? step : 0.5,
+    valveLead: clamp(num(cfg.valve_lead_c, 1), 0, 5),
+    valveDrop: clamp(num(cfg.valve_drop_c, 0.5), 0, 5),
     intervalMs: Math.max(10, num(cfg.interval_seconds, 60)) * 1000,
     overrideMs: Math.max(0, num(cfg.override_minutes, 30)) * 60000,
     echoTolerance: Math.max(0, num(cfg.echo_tolerance_c, 0.25)),
@@ -484,8 +486,8 @@ function baseTargetFor(current, cooling, weather, awayEco) {
 // sometimes-cold window or radiator sensor, decides which side the room is on.
 // A cooling AC is mirrored: while the room is too warm its setpoint stays a
 // lead below its reading, and rises above it once the room is satisfied.
-const OPEN_VALVE_LEAD = 1;
-const CLOSED_VALVE_DROP = 0.5;
+// Both distances are the configured Valve lead and Valve close drop, so a home
+// that overshoots can hold the unit nearer the room target.
 
 function snapToStep(value, step, roundUp) {
   const steps = value / step;
@@ -509,12 +511,12 @@ function compute(current, device, deviceTemp, roomTemp, baseTarget = current.cfg
     wanted = baseTarget;
   } else if (calling) {
     if (cooling) {
-      wanted = Math.min(baseTarget, deviceTemp - Math.max(roomTemp - baseTarget, OPEN_VALVE_LEAD));
+      wanted = Math.min(baseTarget, deviceTemp - Math.max(roomTemp - baseTarget, cfg.valveLead));
     } else {
-      wanted = Math.max(baseTarget, deviceTemp + Math.max(baseTarget - roomTemp, OPEN_VALVE_LEAD));
+      wanted = Math.max(baseTarget, deviceTemp + Math.max(baseTarget - roomTemp, cfg.valveLead));
     }
   } else {
-    wanted = cooling ? deviceTemp + CLOSED_VALVE_DROP : deviceTemp - CLOSED_VALVE_DROP;
+    wanted = cooling ? deviceTemp + cfg.valveDrop : deviceTemp - cfg.valveDrop;
   }
   const roundUp = cooling ? !calling : calling;
   const snapped = snapToStep(wanted, cfg.step, roundUp);

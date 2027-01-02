@@ -114,20 +114,26 @@ of truth; the unit's own reading is only used to position its setpoint.
    valve. On a fresh start inside the band, demand starts from whether the
    room is below or above the target.
 2. **While calling, the setpoint keeps the valve open.** For a TRV it is
-   `max(room target, valve reading + max(target − room, 1 °C))`. A window valve
-   reading 16.9 °C in an 18.6 °C room aiming at 19.5 °C is set to **19.5 °C** —
-   never below the room target because the valve happens to read colder. A
-   valve that reads warmer than the room gets a lead above its own reading, so
-   it keeps heating until the room actually reaches the target. For a cooling
-   AC it is mirrored: `min(cooling target, unit reading − max(room − target,
-   1 °C))`, so a unit reading warmer than the room does not raise the setpoint
-   above the cooling target.
+   `max(room target, valve reading + max(target − room, Valve lead))`. A window
+   valve reading 16.9 °C in an 18.6 °C room aiming at 19.5 °C is set to
+   **19.5 °C** — never below the room target because the valve happens to read
+   colder. A valve that reads warmer than the room gets **Valve lead** (1 °C)
+   above its own reading, so it keeps heating until the room actually reaches
+   the target. That lead is why a TRV's setpoint can sit above the room target:
+   it is the value the unit needs to stay open, not a temperature you asked
+   for. Lower it towards 0 to keep the unit nearer the room target — the room
+   then coasts on the lag term and residual heat, so recovery on a cold morning
+   is slower. For a cooling AC it is mirrored: `min(cooling target, unit
+   reading − max(room − target, Valve lead))`, so a unit reading warmer than the
+   room does not raise the setpoint above the cooling target.
 3. **When the room is satisfied it is Idle and the valve closes.** The
-   setpoint moves just below the unit's reading for heating (`reading − 0.5 °C`,
-   `reading + 0.5 °C` for a cooling AC), which makes the unit's own thermostat
-   close its valve. While idle the setpoint follows the reading as it cools, so
-   the valve cannot re-open by itself. The room row shows `Idle` and the offset
-   as `—`.
+   setpoint moves just below the unit's reading for heating
+   (`reading − Valve close drop`, `reading + Valve close drop` for a cooling
+   AC), which makes the unit's own thermostat close its valve. The drop is
+   0.5 °C by default; raise it to shut the valve harder, lower it to leave the
+   unit's own thermostat in charge sooner. While idle the setpoint follows the
+   reading as it cools, so the valve cannot re-open by itself. The room row
+   shows `Idle` and the offset as `—`.
 4. **Rounding and limits.** The setpoint is snapped to **Setpoint step**
    (0.5 °C) in the direction that keeps the lead while calling (up for heating,
    down for cooling) and the other way when satisfied, so rounding never undoes
@@ -171,13 +177,14 @@ is waiting.
 ### Fine-tuning
 
 Everything except the room target, the optional cooling target and the
-open-window delay is under Advanced: correction limits, rounding step, check
-interval, override period, echo tolerance, setpoint deadband, minimum minutes
-between setpoint changes, mild-weather threshold and drop, pre-cooling
-target/threshold/window, the pre-cooling timezone, the pre-warm duration, the
-Away confirmation ask window and automatic-away hours, and **Send
-notifications** (on by default — push when an open window turns a thermostat off,
-when it closes again, and the Away confirmation ask).
+open-window delay is under Advanced: correction limits, rounding step, valve
+lead and valve close drop, check interval, override period, echo tolerance,
+setpoint deadband, minimum minutes between setpoint changes, mild-weather
+threshold and drop, pre-cooling target/threshold/window, the pre-cooling
+timezone, the pre-warm duration, the Away confirmation ask window and
+automatic-away hours, and **Send notifications** (on by default — push when an
+open window turns a thermostat off, when it closes again, and the Away
+confirmation ask).
 If a room is paired with the wrong sensor, fix its room assignment in the app.
 
 ## Limits

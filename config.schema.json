@@ -102,6 +102,24 @@
         "advanced": true,
         "description": "Rounding step for the corrected TRV target."
       },
+      "valve_lead_c": {
+        "type": "number",
+        "title": "Valve lead (°C)",
+        "default": 1,
+        "minimum": 0,
+        "maximum": 5,
+        "advanced": true,
+        "description": "How far above its own reading a calling thermostat is set, so its valve stays open while the room is still below target."
+      },
+      "valve_drop_c": {
+        "type": "number",
+        "title": "Valve close drop (°C)",
+        "default": 0.5,
+        "minimum": 0,
+        "maximum": 5,
+        "advanced": true,
+        "description": "How far below its own reading a satisfied thermostat is set, so its valve closes instead of re-opening."
+      },
       "interval_seconds": {
         "type": "integer",
         "title": "Check interval (seconds)",

@@ -663,6 +663,19 @@ describe("external sensor correction", () => {
     ]);
     assert.strictEqual(h.status().room_rows[0].state, "Idle");
     plugin.stop();
+
+    // A larger close drop pushes the idle setpoint further below the reading:
+    // 16.9 - 2 = 14.9 rounds DOWN to 14.5, against 16 on the default 0.5.
+    const wider = boot({ ...cfg, valve_drop_c: 2 }, [
+      trv({ temperature: 16.9, target_temp: 19.5 }, "Children"),
+      room(19.8, "room-1", "Children"),
+      contact(false, "window-1", "Children"),
+    ]);
+    assert.deepStrictEqual(wider.commandsTo("trv-1").at(-1), {
+      id: "trv-1", key: "target_temp", value: 14.5,
+    });
+    assert.strictEqual(wider.status().room_rows[0].state, "Idle");
+    plugin.stop();
   });
 
   test("cooling away from a warm unit reading never raises the setpoint above the cooling target", () => {
@@ -730,6 +743,39 @@ describe("external sensor correction", () => {
       contact(false, "window-1", "Living room"),
     ]);
     assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    plugin.stop();
+  });
+
+  test("the valve lead is configurable, so a calling setpoint can hold nearer the unit's reading", () => {
+    // A room 0.4 °C below the target: the default lead of 1 °C is the larger
+    // term, so the unit is asked for 20.4 + 1 = 21.4, which rounds UP to 21.5.
+    const devices = [
+      trv({ temperature: 20.4, target_temp: 20 }, "Kitchen"),
+      room(19.1, "room-1", "Kitchen"),
+      contact(false, "window-1", "Kitchen"),
+    ];
+    const withLead = boot({ ...BASE, target_temperature_c: 19.5 }, devices);
+    assert.strictEqual(withLead.commandsTo("trv-1")[0].value, 21.5);
+    plugin.stop();
+
+    // A lead of 0 leaves the lag term to decide, so the unit is asked for
+    // 20.4 + 0.4 = 20.8, which rounds UP to 21 — nearer the room target.
+    const withoutLead = boot({ ...BASE, target_temperature_c: 19.5, valve_lead_c: 0 }, devices);
+    assert.strictEqual(withoutLead.commandsTo("trv-1")[0].value, 21);
+    plugin.stop();
+  });
+
+  test("a zero valve lead still never pulls the setpoint below the room target", () => {
+    const cfg = { ...BASE, target_temperature_c: 19.5, valve_lead_c: 0 };
+    const h = boot(cfg, [
+      trv({ temperature: 16.9, target_temp: 17.5 }, "Children"),
+      room(18.7, "room-1", "Children"),
+      contact(false, "window-1", "Children"),
+    ]);
+    assert.deepStrictEqual(h.commandsTo("trv-1").at(-1), {
+      id: "trv-1", key: "target_temp", value: 19.5,
+    });
+    assert.strictEqual(h.status().room_rows[0].state, "Heat");
     plugin.stop();
   });
 
