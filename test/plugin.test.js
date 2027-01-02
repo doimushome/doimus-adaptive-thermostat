@@ -252,6 +252,7 @@ describe("virtual coordinator", () => {
         ["value", "outdoor_temp"],
         ["value", "forecast_high"],
         ["table", "room_rows"],
+        ["button", "adaptive.away.confirm"],
       ],
     );
     assert.strictEqual(card.metadata.ui.sections[0].title, undefined);
@@ -1560,8 +1561,19 @@ describe("away confirmation", () => {
     h.emit(event("people-at-home", { people_home: 0 }));
     assert.strictEqual(h.notifications.length, 0);
     assert.deepStrictEqual(h.commandsTo("trv-1"), []);
+    assert.strictEqual(h.status().away_pending, true);
     assert.match(h.status().status_text, /nobody home, Away awaiting confirmation/);
     assert.match(h.subtitle(), /nobody home, Away awaiting confirmation/);
+
+    const uiRows = h.card().metadata.ui.sections.flatMap((section) => section.rows);
+    const awayButton = uiRows.find((row) => row.key === "adaptive.away.confirm");
+    assert.ok(awayButton, "the detail UI carries an Away confirm button");
+    assert.strictEqual(awayButton.invoke, "action");
+    assert.strictEqual(awayButton.primary, true);
+    assert.deepStrictEqual(awayButton.visible_when, {
+      state_key: "away_pending",
+      equals: true,
+    });
 
     plugin.__setNow(() => NOW + 15 * MIN - 1);
     plugin.__tick();
@@ -1589,6 +1601,7 @@ describe("away confirmation", () => {
     assert.deepStrictEqual(h.commandsTo("trv-1"), [
       { id: "trv-1", key: "target_temp", value: 16 },
     ]);
+    assert.strictEqual(h.status().away_pending, false);
     assert.strictEqual(h.status().status_text, "Eco — nobody home, holding 16°C");
     plugin.stop();
   });

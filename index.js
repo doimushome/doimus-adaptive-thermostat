@@ -32,6 +32,14 @@ const STATUS_UI = {
         { type: "value", key: "outdoor_temp", label: "Outside", format: "celsius" },
         { type: "value", key: "forecast_high", label: "Forecast high", format: "celsius" },
         { type: "table", key: "room_rows", label: "Room by room" },
+        {
+          type: "button",
+          key: "adaptive.away.confirm",
+          label: "Switch to Away",
+          invoke: "action",
+          primary: true,
+          visible_when: { state_key: "away_pending", equals: true },
+        },
       ],
     },
   ],
@@ -1026,6 +1034,7 @@ function publish(current) {
     details: details.join("\n") || "No rooms detected yet",
     room_rows: summary.roomRows,
     unassigned: current.unassigned,
+    away_pending: summary.awayPending === true,
   };
   const roomTemp = average(summary.temperatures);
   const setpoint = average(summary.setpoints);
